@@ -1,0 +1,1377 @@
+"""External bioinformatics annotations: UniProt/InterPro, AlphaFold, ClinVar, gnomAD, AlphaMissense, REVEL."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import requests
+from scipy import stats
+from sklearn.metrics import roc_auc_score
+
+from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
+
+AA3_TO_1: dict[str, str] = {
+    "Ala": "A",
+    "Arg": "R",
+    "Asn": "N",
+    "Asp": "D",
+    "Cys": "C",
+    "Glu": "E",
+    "Gln": "Q",
+    "Gly": "G",
+    "His": "H",
+    "Ile": "I",
+    "Leu": "L",
+    "Lys": "K",
+    "Met": "M",
+    "Phe": "F",
+    "Pro": "P",
+    "Ser": "S",
+    "Thr": "T",
+    "Trp": "W",
+    "Tyr": "Y",
+    "Val": "V",
+    "Ter": "*",
+    "Sec": "U",
+}
+
+_HGVSP_MISSENSE_RE = re.compile(
+    r"p\.\(?([A-Z][a-z]{2})(\d+)([A-Z][a-z]{2})\)?(?:$|[^A-Za-z0-9_*])"
+)
+_NON_MISSENSE_HGVSP_RE = re.compile(r"(fs|del|ins|dup|ext|Ter|\*|=|\?)", re.IGNORECASE)
+
+_SESSION = requests.Session()
+_SESSION.headers.update({"User-Agent": "FowlerLab-dms-basic-analysis/0.1"})
+
+
+def _get_json(url: str, *, params: dict[str, Any] | None = None, timeout: int = 45) -> Any:
+    for attempt in range(4):
+        resp = _SESSION.get(url, params=params, timeout=timeout)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    resp.raise_for_status()
+    return {}
+
+
+def _post_json(url: str, *, payload: dict[str, Any], timeout: int = 60) -> Any:
+    for attempt in range(4):
+        resp = _SESSION.post(url, json=payload, timeout=timeout)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    resp.raise_for_status()
+    return {}
+
+
+def parse_hgvsp_to_short(hgvsp: str | None) -> str | None:
+    """Convert 'p.Arg123Cys' or 'NP_...:p.(Arg123Cys)' to canonical 'R123C' (strictly missense)."""
+    if not hgvsp or not isinstance(hgvsp, str):
+        return None
+    # Isolate protein-level annotation if a full ClinVar title like "NM_...(GENE):c.123del (p.Glu438SerfsTer12)" is passed
+    p_idx = hgvsp.find("p.")
+    if p_idx == -1:
+        return None
+    p_part = hgvsp[p_idx:].split()[0].rstrip(");,")
+    if _NON_MISSENSE_HGVSP_RE.search(p_part):
+        return None
+    m = _HGVSP_MISSENSE_RE.search(p_part)
+    if not m:
+        return None
+    wt = AA3_TO_1.get(m.group(1))
+    pos = int(m.group(2))
+    mut = AA3_TO_1.get(m.group(3))
+    if not wt or not mut or mut == "*" or wt == mut:
+        return None
+    return f"{wt}{pos}{mut}"
+
+
+def parse_clinvar_star_rating(review_status: str | None) -> int:
+    """Map ClinVar review status string to 0-4 gold stars."""
+    if not review_status:
+        return 0
+    s = review_status.strip().lower()
+    if "practice guideline" in s:
+        return 4
+    if "reviewed by expert panel" in s:
+        return 3
+    if "multiple submitters, no conflicts" in s:
+        return 2
+    if "criteria provided" in s:
+        return 1
+    return 0
+
+
+def classify_clinvar_significance(clinsig: str | None) -> str:
+    """Normalize ClinVar clinical significance string into P/LP, B/LB, VUS, Conflicting, Other."""
+    if not clinsig:
+        return "Other"
+    s = clinsig.strip().lower()
+    if "conflicting" in s:
+        return "Conflicting"
+    if "uncertain" in s:
+        return "VUS"
+    if "pathogenic" in s and "benign" not in s:
+        return "P/LP"
+    if "benign" in s and "pathogenic" not in s:
+        return "B/LB"
+    return "Other"
+
+
+# ---------------------------------------------------------------------------
+# 1. UniProt + InterPro Domains
+# ---------------------------------------------------------------------------
+
+
+def fetch_uniprot_and_domains(
+    gene: str,
+    uniprot_id: str,
+    ref_dir: Path,
+    *,
+    custom_domains: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch/cache UniProt entry and InterPro Pfam domains."""
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    up_cache = ref_dir / "uniprot.json"
+    ip_cache = ref_dir / "interpro_domains.json"
+
+    if up_cache.exists():
+        up_data = json.loads(up_cache.read_text(encoding="utf-8"))
+    else:
+        acc = uniprot_id
+        if not acc:
+            res = _get_json(
+                "https://rest.uniprot.org/uniprotkb/search",
+                params={
+                    "query": f"gene_exact:{gene} AND organism_id:9606 AND reviewed:true",
+                    "format": "json",
+                    "size": 1,
+                },
+            )
+            results = res.get("results") or []
+            if not results:
+                raise ValueError(f"Could not resolve reviewed human UniProt accession for gene '{gene}'.")
+            up_data = results[0]
+        else:
+            up_data = _get_json(f"https://rest.uniprot.org/uniprotkb/{acc}.json")
+        up_cache.write_text(json.dumps(up_data, indent=2), encoding="utf-8")
+
+    acc = up_data.get("primaryAccession", uniprot_id)
+    seq = (up_data.get("sequence") or {}).get("value", "")
+
+    # Extract Ensembl IDs from UniProt cross-references
+    ensg, enst = "", ""
+    pdbs: list[dict[str, Any]] = []
+    for xref in up_data.get("uniProtKBCrossReferences", []):
+        db = xref.get("database")
+        if db == "Ensembl" and not enst:
+            tid = xref.get("id", "")
+            props = {p.get("key"): p.get("value") for p in xref.get("properties", [])}
+            gid = props.get("GeneId", "")
+            if tid:
+                enst = tid.split(".")[0]
+            if gid:
+                ensg = gid.split(".")[0]
+        elif db == "PDB":
+            props = {p.get("key"): p.get("value") for p in xref.get("properties", [])}
+            pdbs.append(
+                {
+                    "pdb_id": xref.get("id"),
+                    "method": props.get("Method", ""),
+                    "resolution": props.get("Resolution", ""),
+                    "chains": props.get("Chains", ""),
+                }
+            )
+
+    # Extract UniProt features (domains, DNA binding, motifs, active/binding sites)
+    up_domains: list[dict[str, Any]] = []
+    functional_sites: list[dict[str, Any]] = []
+    for feat in up_data.get("features", []):
+        ftype = feat.get("type", "")
+        loc = feat.get("location") or {}
+        start = (loc.get("start") or {}).get("value")
+        end = (loc.get("end") or {}).get("value")
+        desc = feat.get("description", "")
+        if start is None or end is None:
+            continue
+        start_i, end_i = int(start), int(end)
+        if ftype in {"Domain", "DNA binding", "Zinc finger"}:
+            up_domains.append({"name": desc or ftype, "start": start_i, "end": end_i, "source": "UniProt"})
+        elif ftype in {"Active site", "Binding site", "Site", "Motif", "Region"}:
+            if ftype == "Region" and "Disordered" in desc:
+                continue
+            functional_sites.append(
+                {"type": ftype, "name": desc or ftype, "start": start_i, "end": end_i}
+            )
+
+    # Fetch InterPro Pfam domains for reliable domain boundaries
+    pfam_domains: list[dict[str, Any]] = []
+    if ip_cache.exists():
+        ip_raw = json.loads(ip_cache.read_text(encoding="utf-8"))
+    else:
+        try:
+            ip_raw = _get_json(
+                f"https://www.ebi.ac.uk/interpro/api/entry/pfam/protein/uniprot/{acc}",
+                params={"format": "json"},
+            )
+        except Exception:
+            ip_raw = {"results": []}
+        ip_cache.write_text(json.dumps(ip_raw, indent=2), encoding="utf-8")
+
+    for entry in ip_raw.get("results", []):
+        meta = entry.get("metadata") or {}
+        dname = meta.get("name") or meta.get("accession") or "Pfam domain"
+        for prot in entry.get("proteins", []):
+            for loc in prot.get("entry_protein_locations", []):
+                for frag in loc.get("fragments", []):
+                    pfam_domains.append(
+                        {
+                            "name": dname,
+                            "start": int(frag["start"]),
+                            "end": int(frag["end"]),
+                            "source": "Pfam/InterPro",
+                            "accession": meta.get("accession", ""),
+                        }
+                    )
+
+    # Priority: user custom_domains > UniProt domains + non-overlapping Pfam domains
+    if custom_domains:
+        domains = list(custom_domains)
+    else:
+        domains = list(up_domains)
+        for pd_item in pfam_domains:
+            overlaps = any(
+                min(d["end"], pd_item["end"]) - max(d["start"], pd_item["start"]) > 15
+                for d in domains
+            )
+            if not overlaps:
+                domains.append(pd_item)
+        domains.sort(key=lambda d: (int(d["start"]), int(d["end"])))
+
+    # Function comment
+    func_texts = []
+    for c in up_data.get("comments", []):
+        if c.get("commentType") == "FUNCTION":
+            for t in c.get("texts", []):
+                if t.get("value"):
+                    func_texts.append(t["value"])
+
+    return {
+        "uniprot_id": acc,
+        "gene": gene,
+        "sequence": seq,
+        "length": len(seq),
+        "ensembl_gene_id": ensg,
+        "ensembl_transcript_id": enst,
+        "domains": domains,
+        "pfam_domains": pfam_domains,
+        "uniprot_domains": up_domains,
+        "functional_sites": functional_sites,
+        "pdbs": pdbs,
+        "function_summary": " ".join(func_texts),
+    }
+
+
+def assign_domain_for_position(pos: int, domains: list[dict[str, Any]]) -> str:
+    for d in domains:
+        if int(d["start"]) <= pos <= int(d["end"]):
+            return str(d["name"])
+    return "Unannotated / Linker"
+
+
+# ---------------------------------------------------------------------------
+# 2. AlphaFold Structure & AlphaMissense
+# ---------------------------------------------------------------------------
+
+
+def fetch_alphafold_and_alphamissense(
+    uniprot_id: str,
+    ref_dir: Path,
+    *,
+    fetch_structure: bool = True,
+    fetch_am: bool = True,
+) -> tuple[Path | None, pd.DataFrame]:
+    """Download/cache AlphaFold v6 mmCIF and full 19xL AlphaMissense CSV from AlphaFold DB."""
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    meta_cache = ref_dir / f"AF-{uniprot_id}-metadata.json"
+    if meta_cache.exists():
+        entry = json.loads(meta_cache.read_text(encoding="utf-8"))
+        if isinstance(entry, list):
+            entry = entry[0]
+    else:
+        data = _get_json(f"https://alphafold.ebi.ac.uk/api/prediction/{uniprot_id}")
+        entry = data[0] if isinstance(data, list) else data
+        meta_cache.write_text(json.dumps(entry, indent=2), encoding="utf-8")
+
+    cif_path: Path | None = None
+    if fetch_structure:
+        # Prefer any pre-existing AF .cif in ref_dir
+        existing = sorted(ref_dir.glob(f"AF-{uniprot_id}*.cif"))
+        if existing:
+            cif_path = existing[0]
+        else:
+            cif_url = entry.get("cifUrl")
+            if cif_url:
+                cif_path = ref_dir / Path(cif_url).name
+                resp = _SESSION.get(cif_url, timeout=60)
+                resp.raise_for_status()
+                cif_path.write_bytes(resp.content)
+
+    am_df = pd.DataFrame(columns=["variant", "am_pathogenicity", "am_class"])
+    if fetch_am:
+        am_cache = ref_dir / f"AF-{uniprot_id}-alphamissense.csv"
+        if not am_cache.exists():
+            am_url = entry.get("amAnnotationsUrl")
+            if am_url:
+                resp = _SESSION.get(am_url, timeout=60)
+                resp.raise_for_status()
+                am_cache.write_bytes(resp.content)
+        if am_cache.exists():
+            raw_am = pd.read_csv(am_cache)
+            # Standard AFDB AlphaMissense CSV columns: protein_variant, am_pathogenicity, am_class
+            vcol = "protein_variant" if "protein_variant" in raw_am.columns else raw_am.columns[0]
+            pcol = "am_pathogenicity" if "am_pathogenicity" in raw_am.columns else raw_am.columns[1]
+            ccol = "am_class" if "am_class" in raw_am.columns else raw_am.columns[2]
+            am_df = pd.DataFrame(
+                {
+                    "variant": raw_am[vcol].astype(str).str.strip(),
+                    "am_pathogenicity": pd.to_numeric(raw_am[pcol], errors="coerce"),
+                    "am_class": raw_am[ccol].astype(str).str.strip(),
+                }
+            ).drop_duplicates(subset=["variant"])
+
+    return cif_path, am_df
+
+
+# ---------------------------------------------------------------------------
+# 3. REVEL via MyVariant.info (dbNSFP hg38)
+# ---------------------------------------------------------------------------
+
+
+def fetch_revel_myvariant(
+    gene: str,
+    canonical_seq: str,
+    ref_dir: Path,
+    *,
+    ensembl_transcript_id: str = "",
+) -> pd.DataFrame:
+    """Fetch/cache all SNV-accessible REVEL missense scores for a gene via MyVariant.info."""
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    cache_tsv = ref_dir / f"{gene}_revel_dbnsfp.tsv"
+    if cache_tsv.exists():
+        return pd.read_csv(cache_tsv, sep="\t")
+
+    rows: list[dict[str, Any]] = []
+    scroll_id: str | None = None
+    base_url = "https://myvariant.info/v1/query"
+    params: dict[str, Any] = {
+        "q": f"dbnsfp.genename:{gene}",
+        "fields": "dbnsfp.aa,dbnsfp.revel,dbnsfp.ensembl,dbnsfp.hgvsp",
+        "size": 1000,
+        "fetch_all": "true",
+        "assembly": "hg38",
+    }
+
+    while True:
+        if scroll_id:
+            data = _get_json(base_url, params={"scroll_id": scroll_id})
+        else:
+            data = _get_json(base_url, params=params)
+        hits = data.get("hits") or []
+        if not hits:
+            break
+        for h in hits:
+            dbn_raw = h.get("dbnsfp")
+            dbn_list = dbn_raw if isinstance(dbn_raw, list) else ([dbn_raw] if isinstance(dbn_raw, dict) else [])
+            for dbn in dbn_list:
+                if not isinstance(dbn, dict):
+                    continue
+                revel_obj = dbn.get("revel")
+                if isinstance(revel_obj, list):
+                    revel_obj = revel_obj[0] if revel_obj and isinstance(revel_obj[0], dict) else {}
+                rev_raw = revel_obj.get("score") if isinstance(revel_obj, dict) else None
+                if rev_raw is None:
+                    continue
+                if isinstance(rev_raw, list):
+                    vals = []
+                    for x in rev_raw:
+                        if x is not None and str(x) != ".":
+                            try:
+                                vals.append(float(x))
+                            except (ValueError, TypeError):
+                                pass
+                    revel_score = float(np.max(vals)) if vals else float("nan")
+                else:
+                    try:
+                        revel_score = float(rev_raw)
+                    except (ValueError, TypeError):
+                        continue
+                if not np.isfinite(revel_score):
+                    continue
+
+                aa_raw = dbn.get("aa")
+                aa_objs = aa_raw if isinstance(aa_raw, list) else ([aa_raw] if isinstance(aa_raw, dict) else [])
+                ens_raw = dbn.get("ensembl")
+                ens_obj = ens_raw[0] if (isinstance(ens_raw, list) and ens_raw and isinstance(ens_raw[0], dict)) else (ens_raw if isinstance(ens_raw, dict) else {})
+                ens_tids = ens_obj.get("transcriptid")
+                tid_list = ens_tids if isinstance(ens_tids, list) else [ens_tids]
+
+                for aa_obj in aa_objs:
+                    if not isinstance(aa_obj, dict):
+                        continue
+                    ref_aa = aa_obj.get("ref")
+                    alt_aa = aa_obj.get("alt")
+                    if isinstance(ref_aa, list):
+                        ref_aa = ref_aa[0] if ref_aa else None
+                    if isinstance(alt_aa, list):
+                        alt_aa = alt_aa[0] if alt_aa else None
+                    pos_raw = aa_obj.get("pos")
+                    if not ref_aa or not alt_aa or ref_aa == alt_aa or alt_aa == "*":
+                        continue
+
+                    pos_list = pos_raw if isinstance(pos_raw, list) else [pos_raw]
+                    chosen_pos: int | None = None
+                    if ensembl_transcript_id and len(tid_list) == len(pos_list):
+                        for tid, pval in zip(tid_list, pos_list):
+                            if tid and str(tid).split(".")[0] == ensembl_transcript_id:
+                                try:
+                                    chosen_pos = int(pval)
+                                    break
+                                except (ValueError, TypeError):
+                                    pass
+                    if chosen_pos is None:
+                        for pval in pos_list:
+                            try:
+                                pi = int(pval)
+                            except (ValueError, TypeError):
+                                continue
+                            if 1 <= pi <= len(canonical_seq) and canonical_seq[pi - 1] == ref_aa:
+                                chosen_pos = pi
+                                break
+                    if chosen_pos is None:
+                        continue
+                    if canonical_seq and (
+                        chosen_pos < 1
+                        or chosen_pos > len(canonical_seq)
+                        or canonical_seq[chosen_pos - 1] != ref_aa
+                    ):
+                        continue
+
+                    rows.append(
+                        {
+                            "variant": f"{ref_aa}{chosen_pos}{alt_aa}",
+                            "revel_score": revel_score,
+                            "genomic_id": h.get("_id", ""),
+                        }
+                    )
+        scroll_id = data.get("_scroll_id")
+        if not scroll_id:
+            break
+
+    revel_df = (
+        pd.DataFrame(rows)
+        .groupby("variant", as_index=False)
+        .agg(revel_score=("revel_score", "max"), n_snvs_revel=("genomic_id", "nunique"))
+        if rows
+        else pd.DataFrame(columns=["variant", "revel_score", "n_snvs_revel"])
+    )
+    revel_df.to_csv(cache_tsv, sep="\t", index=False)
+    return revel_df
+
+
+# ---------------------------------------------------------------------------
+# 4. gnomAD v4 (Variants + Gene Constraint + ClinVar fallback)
+# ---------------------------------------------------------------------------
+
+_GNOMAD_GENE_QUERY = """
+query GeneVariants($geneSymbol: String!, $dataset: DatasetId!, $refGenome: ReferenceGenomeId!) {
+  gene(gene_symbol: $geneSymbol, reference_genome: $refGenome) {
+    gene_id
+    symbol
+    canonical_transcript_id
+    mane_select_transcript {
+      ensembl_id
+    }
+    gnomad_constraint {
+      pLI
+      oe_lof
+      oe_lof_upper
+      oe_mis
+      mis_z
+      oe_syn
+      lof_z
+    }
+    variants(dataset: $dataset) {
+      variant_id
+      pos
+      ref
+      alt
+      rsids
+      hgvsp
+      consequence
+      exome {
+        ac
+        an
+        ac_hom
+      }
+      genome {
+        ac
+        an
+        ac_hom
+      }
+    }
+    clinvar_variants {
+      variant_id
+      clinvar_variation_id
+      clinical_significance
+      gold_stars
+      review_status
+      hgvsp
+      major_consequence
+      in_gnomad
+    }
+  }
+}
+"""
+
+
+def fetch_gnomad_gene_data(
+    gene: str,
+    canonical_seq: str,
+    ref_dir: Path,
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
+    """Fetch/cache gnomAD v4 gene constraint, population missense variants, and gnomAD-hosted ClinVar."""
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    raw_cache = ref_dir / f"{gene}_gnomad_v4.json"
+
+    if raw_cache.exists():
+        gdata = json.loads(raw_cache.read_text(encoding="utf-8"))
+    else:
+        resp = _post_json(
+            "https://gnomad.broadinstitute.org/api",
+            payload={
+                "query": _GNOMAD_GENE_QUERY,
+                "variables": {
+                    "geneSymbol": gene,
+                    "dataset": "gnomad_r4",
+                    "refGenome": "GRCh38",
+                },
+            },
+        )
+        gdata = (resp.get("data") or {}).get("gene") or {}
+        if not gdata:
+            raise RuntimeError(f"gnomAD GraphQL query returned empty gene record for {gene}: {resp.get('errors')}")
+        raw_cache.write_text(json.dumps(gdata, indent=2), encoding="utf-8")
+
+    constraint = gdata.get("gnomad_constraint") or {}
+    mane_tid = (gdata.get("mane_select_transcript") or {}).get("ensembl_id") or gdata.get(
+        "canonical_transcript_id", ""
+    )
+
+    # Parse gnomAD population missense variants (strictly missense_variant consequence)
+    gn_rows: list[dict[str, Any]] = []
+    for v in gdata.get("variants") or []:
+        cons = str(v.get("consequence") or "").lower()
+        if cons and "missense" not in cons:
+            continue
+        short = parse_hgvsp_to_short(v.get("hgvsp"))
+        if not short:
+            continue
+        pos = int(short[1:-1])
+        if canonical_seq and (pos < 1 or pos > len(canonical_seq) or canonical_seq[pos - 1] != short[0]):
+            continue
+        ex = v.get("exome") or {}
+        ge = v.get("genome") or {}
+        ac = int(ex.get("ac") or 0) + int(ge.get("ac") or 0)
+        an = int(ex.get("an") or 0) + int(ge.get("an") or 0)
+        hom = int(ex.get("ac_hom") or 0) + int(ge.get("ac_hom") or 0)
+        af = (ac / an) if an > 0 else 0.0
+        gn_rows.append(
+            {
+                "variant": short,
+                "gnomad_ac": ac,
+                "gnomad_an": an,
+                "gnomad_af": af,
+                "gnomad_hom": hom,
+                "gnomad_variant_id": v.get("variant_id", ""),
+            }
+        )
+
+    if gn_rows:
+        gn_raw = pd.DataFrame(gn_rows)
+        gnomad_df = (
+            gn_raw.groupby("variant", as_index=False)
+            .agg(
+                gnomad_ac=("gnomad_ac", "sum"),
+                gnomad_an=("gnomad_an", "max"),
+                gnomad_af=("gnomad_af", "max"),
+                gnomad_hom=("gnomad_hom", "sum"),
+                gnomad_n_alleles=("gnomad_variant_id", "nunique"),
+            )
+        )
+    else:
+        gnomad_df = pd.DataFrame(
+            columns=["variant", "gnomad_ac", "gnomad_an", "gnomad_af", "gnomad_hom", "gnomad_n_alleles"]
+        )
+
+    # Parse ClinVar variants embedded in gnomAD gene payload (strictly missense)
+    cv_rows: list[dict[str, Any]] = []
+    for cv in gdata.get("clinvar_variants") or []:
+        mcons = str(cv.get("major_consequence") or "").lower()
+        if mcons and "missense" not in mcons:
+            continue
+        short = parse_hgvsp_to_short(cv.get("hgvsp"))
+        if not short:
+            continue
+        pos = int(short[1:-1])
+        if canonical_seq and (pos < 1 or pos > len(canonical_seq) or canonical_seq[pos - 1] != short[0]):
+            continue
+        stars = int(cv.get("gold_stars") if cv.get("gold_stars") is not None else parse_clinvar_star_rating(cv.get("review_status")))
+        csig = str(cv.get("clinical_significance") or "")
+        cv_rows.append(
+            {
+                "variant": short,
+                "clinvar_id": str(cv.get("clinvar_variation_id") or ""),
+                "clinvar_genomic_id": str(cv.get("variant_id") or ""),
+                "clinvar_sig_raw": csig,
+                "clinvar_class": classify_clinvar_significance(csig),
+                "clinvar_stars": stars,
+                "clinvar_review_status": str(cv.get("review_status") or ""),
+            }
+        )
+
+    cv_df = _deduplicate_clinvar_rows(cv_rows)
+    meta = {
+        "gene_id": gdata.get("gene_id", ""),
+        "mane_transcript_id": mane_tid,
+        "constraint": constraint,
+    }
+    return meta, gnomad_df, cv_df
+
+
+def fetch_clinvar_ncbi(
+    gene: str,
+    canonical_seq: str,
+    ref_dir: Path,
+    *,
+    skill_summary_json: Path | None = None,
+) -> pd.DataFrame:
+    """Fetch ClinVar missense variants from pre-fetched skill JSON or NCBI E-utilities."""
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    cache_tsv = ref_dir / f"{gene}_clinvar_ncbi.tsv"
+
+    records: list[dict[str, Any]] = []
+    if skill_summary_json and skill_summary_json.exists():
+        records = json.loads(skill_summary_json.read_text(encoding="utf-8"))
+    elif cache_tsv.exists():
+        return pd.read_csv(cache_tsv, sep="\t")
+    else:
+        api_key = os.environ.get("NCBI_API_KEY", "")
+        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+        s_params: dict[str, Any] = {
+            "db": "clinvar",
+            "term": f"{gene}[gene] AND \"missense variant\"[molecular_consequence]",
+            "retmode": "json",
+            "retmax": 5000,
+        }
+        if api_key:
+            s_params["api_key"] = api_key
+        s_data = _get_json(f"{base}/esearch.fcgi", params=s_params)
+        id_list = (s_data.get("esearchresult") or {}).get("idlist") or []
+        for i in range(0, len(id_list), 200):
+            batch = id_list[i : i + 200]
+            e_params: dict[str, Any] = {
+                "db": "clinvar",
+                "id": ",".join(batch),
+                "retmode": "json",
+            }
+            if api_key:
+                e_params["api_key"] = api_key
+            e_data = _get_json(f"{base}/esummary.fcgi", params=e_params)
+            res = e_data.get("result") or {}
+            for uid in batch:
+                item = res.get(str(uid))
+                if not isinstance(item, dict):
+                    continue
+                germline = item.get("germline_classification") or {}
+                csig = germline.get("description") or (item.get("clinical_significance") or {}).get("description", "")
+                rstat = germline.get("review_status") or (item.get("clinical_significance") or {}).get("review_status", "")
+                records.append(
+                    {
+                        "variant_id": str(uid),
+                        "title": item.get("title", ""),
+                        "clinical_significance": csig,
+                        "review_status": rstat,
+                    }
+                )
+            time.sleep(0.35 if not api_key else 0.12)
+
+    cv_rows: list[dict[str, Any]] = []
+    for rec in records:
+        title = str(rec.get("title") or "")
+        short = parse_hgvsp_to_short(title)
+        if not short:
+            continue
+        pos = int(short[1:-1])
+        if canonical_seq and (pos < 1 or pos > len(canonical_seq) or canonical_seq[pos - 1] != short[0]):
+            continue
+        rstat = str(rec.get("review_status") or "")
+        csig = str(rec.get("clinical_significance") or "")
+        cv_rows.append(
+            {
+                "variant": short,
+                "clinvar_id": str(rec.get("variant_id") or ""),
+                "clinvar_genomic_id": "",
+                "clinvar_sig_raw": csig,
+                "clinvar_class": classify_clinvar_significance(csig),
+                "clinvar_stars": parse_clinvar_star_rating(rstat),
+                "clinvar_review_status": rstat,
+            }
+        )
+    df = _deduplicate_clinvar_rows(cv_rows)
+    df.to_csv(cache_tsv, sep="\t", index=False)
+    return df
+
+
+def _deduplicate_clinvar_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    cols = [
+        "variant",
+        "clinvar_id",
+        "clinvar_genomic_id",
+        "clinvar_sig_raw",
+        "clinvar_class",
+        "clinvar_stars",
+        "clinvar_review_status",
+    ]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(rows)
+    # Priority when multiple nucleotide changes map to the same AA substitution:
+    # highest stars first, then P/LP > B/LB > VUS > Conflicting > Other
+    prio = {"P/LP": 4, "B/LB": 3, "VUS": 2, "Conflicting": 1, "Other": 0}
+    df["_prio"] = df["clinvar_class"].map(prio).fillna(0)
+    df = (
+        df.sort_values(["clinvar_stars", "_prio"], ascending=[False, False])
+        .drop_duplicates(subset=["variant"], keep="first")
+        .drop(columns=["_prio"])
+        .reset_index(drop=True)
+    )
+    return df[cols]
+
+
+# ---------------------------------------------------------------------------
+# 5. Summary Statistics: ClinVar + OddsPath, gnomAD, VEP Discordance
+# ---------------------------------------------------------------------------
+
+
+def compute_clinvar_metrics(
+    df: pd.DataFrame,
+    *,
+    score_col: str = "score_clean",
+    min_stars: int = 2,
+    low_cutoff: float | None = None,
+    high_cutoff: float | None = None,
+) -> dict[str, Any]:
+    """Compute ClinVar P/LP vs B/LB separation (low, high, and two-sided), AUROC, MWU p, and OddsPath."""
+    mis = df[df["variant_category"] == "missense"].copy()
+    sub = mis[mis["clinvar_stars"].fillna(-1) >= min_stars]
+
+    plp = sub.loc[sub["clinvar_class"] == "P/LP", score_col].dropna()
+    blb = sub.loc[sub["clinvar_class"] == "B/LB", score_col].dropna()
+    vus = sub.loc[sub["clinvar_class"] == "VUS", score_col].dropna()
+    conf = sub.loc[sub["clinvar_class"] == "Conflicting", score_col].dropna()
+
+    # Also compute >=1* counts & medians for context (important when >=2* is sparse)
+    sub1 = mis[mis["clinvar_stars"].fillna(-1) >= 1]
+    plp1 = sub1.loc[sub1["clinvar_class"] == "P/LP", score_col].dropna()
+    blb1 = sub1.loc[sub1["clinvar_class"] == "B/LB", score_col].dropna()
+    counts_1star = {
+        k: int((sub1["clinvar_class"] == k).sum()) for k in ("P/LP", "B/LB", "VUS", "Conflicting")
+    }
+
+    syn = df.loc[df["variant_category"] == "synonymous", score_col].dropna()
+    syn_med = float(syn.median()) if len(syn) else 1.0
+
+    def _auroc_pair(pos_vals: pd.Series, neg_vals: pd.Series) -> tuple[float | None, float | None, float | None, float | None]:
+        if len(pos_vals) < 2 or len(neg_vals) < 2:
+            return None, None, None, None
+        y_true = np.concatenate([np.ones(len(pos_vals)), np.zeros(len(neg_vals))])
+        raw = np.concatenate([pos_vals.to_numpy(dtype=float), neg_vals.to_numpy(dtype=float)])
+        auc_low = round(float(roc_auc_score(y_true, -raw)), 4)
+        auc_high = round(float(roc_auc_score(y_true, raw)), 4)
+        auc_abs = round(float(roc_auc_score(y_true, np.abs(raw - syn_med))), 4)
+        _, pval = stats.mannwhitneyu(pos_vals, neg_vals, alternative="two-sided")
+        return auc_low, auc_high, auc_abs, float(pval)
+
+    auc_low, auc_high, auc_abs, mwu_p = _auroc_pair(plp, blb)
+    auc_syn_low, auc_syn_high, auc_syn_abs, _ = _auroc_pair(plp, syn)
+    auc1_low, auc1_high, auc1_abs, mwu1_p = _auroc_pair(plp1, blb1)
+
+    # Determine dominant direction (low vs high vs two-sided) from P/LP median relative to synonymous median
+    direction = "low"
+    if len(plp) >= 2 and float(plp.median()) > syn_med + 0.15:
+        direction = "high"
+    elif len(plp) == 0 and len(plp1) >= 2 and float(plp1.median()) > syn_med + 0.15:
+        direction = "high"
+
+    primary_auroc = (
+        (auc_high if direction == "high" else auc_low)
+        if auc_low is not None
+        else None
+    )
+    primary_auroc_vs_syn = (
+        (auc_syn_high if direction == "high" else auc_syn_low)
+        if auc_syn_low is not None
+        else None
+    )
+
+    def _is_abn(vals: pd.Series) -> pd.Series:
+        if direction == "high" and high_cutoff is not None:
+            return vals > high_cutoff
+        if low_cutoff is not None and high_cutoff is not None:
+            return vals < low_cutoff
+        if low_cutoff is not None:
+            return vals < low_cutoff
+        return pd.Series(False, index=vals.index)
+
+    def _is_abn_either(vals: pd.Series) -> pd.Series:
+        m = pd.Series(False, index=vals.index)
+        if low_cutoff is not None:
+            m |= vals < low_cutoff
+        if high_cutoff is not None:
+            m |= vals > high_cutoff
+        return m
+
+    oddspath_path: float | None = None
+    oddspath_benign: float | None = None
+    sens: float | None = None
+    spec: float | None = None
+    if len(plp) >= 1 and (low_cutoff is not None or high_cutoff is not None):
+        plp_abn = int(_is_abn(plp).sum())
+        sens = round(plp_abn / len(plp), 4)
+        if len(blb) >= 1:
+            blb_abn = int(_is_abn(blb).sum())
+            blb_norm = len(blb) - blb_abn
+            plp_norm = len(plp) - plp_abn
+            spec = round(blb_norm / len(blb), 4)
+            n_tot = len(plp) + len(blb)
+            p1 = len(plp) / n_tot
+            n_abn = plp_abn + blb_abn
+            if n_abn > 0:
+                p2_abn = (plp_abn / n_abn) if blb_abn > 0 else (plp_abn / (n_abn + 1))
+                if 0 < p2_abn < 1:
+                    oddspath_path = round((p2_abn * (1 - p1)) / ((1 - p2_abn) * p1), 3)
+            n_norm = plp_norm + blb_norm
+            if n_norm > 0:
+                p2_norm = (plp_norm / n_norm) if plp_norm > 0 else (1 / (n_norm + 1))
+                if 0 < p2_norm < 1:
+                    oddspath_benign = round((p2_norm * (1 - p1)) / ((1 - p2_norm) * p1), 3)
+
+    vus_low_frac = (
+        round(float((vus < low_cutoff).mean()), 4)
+        if (low_cutoff is not None and len(vus) > 0)
+        else None
+    )
+    vus_high_frac = (
+        round(float((vus > high_cutoff).mean()), 4)
+        if (high_cutoff is not None and len(vus) > 0)
+        else None
+    )
+    vus_abn_either_frac = (
+        round(float(_is_abn_either(vus).mean()), 4)
+        if ((low_cutoff is not None or high_cutoff is not None) and len(vus) > 0)
+        else None
+    )
+
+    return {
+        "min_stars": min_stars,
+        "effect_direction": direction,
+        "n_plp": int(len(plp)),
+        "n_blb": int(len(blb)),
+        "n_vus": int(len(vus)),
+        "n_conflicting": int(len(conf)),
+        "plp_median": round(float(plp.median()), 4) if len(plp) else None,
+        "blb_median": round(float(blb.median()), 4) if len(blb) else None,
+        "vus_median": round(float(vus.median()), 4) if len(vus) else None,
+        "auroc_plp_vs_blb": primary_auroc,
+        "auroc_plp_vs_blb_low": auc_low,
+        "auroc_plp_vs_blb_high": auc_high,
+        "auroc_plp_vs_blb_twosided": auc_abs,
+        "auroc_plp_vs_syn": primary_auroc_vs_syn,
+        "mwu_p_plp_vs_blb": mwu_p,
+        "sensitivity_at_syn_cutoff": sens,
+        "specificity_at_syn_cutoff": spec,
+        "oddspath_pathogenic": oddspath_path,
+        "oddspath_benign": oddspath_benign,
+        "vus_low_fraction": vus_low_frac,
+        "vus_high_fraction": vus_high_frac,
+        "vus_abnormal_fraction": vus_abn_either_frac,
+        "counts_ge_1star": counts_1star,
+        "ge_1star_auroc_plp_vs_blb": (auc1_high if direction == "high" else auc1_low) if auc1_low is not None else None,
+        "ge_1star_mwu_p": mwu1_p,
+        "ge_1star_plp_median": round(float(plp1.median()), 4) if len(plp1) else None,
+        "ge_1star_blb_median": round(float(blb1.median()), 4) if len(blb1) else None,
+    }
+
+
+def compute_gnomad_metrics(
+    df: pd.DataFrame,
+    constraint: dict[str, Any],
+    *,
+    score_col: str = "score_clean",
+    low_cutoff: float | None = None,
+) -> dict[str, Any]:
+    """Summarize gnomAD allele frequency tiers, constraint, and DMS score correlation."""
+    mis = df[df["variant_category"] == "missense"].copy()
+    af = pd.to_numeric(mis.get("gnomad_af"), errors="coerce").fillna(0.0)
+    obs = mis[af > 0].copy()
+    unobs = mis[af <= 0].copy()
+
+    def _af_tier(val: float) -> str:
+        if val <= 0:
+            return "Absent"
+        if val < 1e-5:
+            return "Ultra-rare (<1e-5)"
+        if val < 1e-4:
+            return "Rare (1e-5–1e-4)"
+        if val < 1e-3:
+            return "Low-freq (1e-4–1e-3)"
+        return "Common (>=1e-3)"
+
+    tiers = [_af_tier(v) for v in af]
+    mis["_af_tier"] = tiers
+    tier_summary: list[dict[str, Any]] = []
+    for tname in [
+        "Absent",
+        "Ultra-rare (<1e-5)",
+        "Rare (1e-5–1e-4)",
+        "Low-freq (1e-4–1e-3)",
+        "Common (>=1e-3)",
+    ]:
+        vals = mis.loc[mis["_af_tier"] == tname, score_col].dropna()
+        if len(vals):
+            tier_summary.append(
+                {
+                    "tier": tname,
+                    "n": int(len(vals)),
+                    "median_score": round(float(vals.median()), 4),
+                    "frac_low": round(float((vals < low_cutoff).mean()), 4)
+                    if low_cutoff is not None
+                    else None,
+                }
+            )
+
+    spearman_af: float | None = None
+    spearman_p: float | None = None
+    if len(obs) >= 10:
+        rho, pval = stats.spearmanr(
+            np.log10(pd.to_numeric(obs["gnomad_af"], errors="coerce")),
+            pd.to_numeric(obs[score_col], errors="coerce"),
+        )
+        if np.isfinite(rho):
+            spearman_af = round(float(rho), 4)
+            spearman_p = float(pval)
+
+    mwu_obs_unobs_p: float | None = None
+    if len(obs) >= 5 and len(unobs) >= 5:
+        _, pval = stats.mannwhitneyu(
+            obs[score_col].dropna(), unobs[score_col].dropna(), alternative="two-sided"
+        )
+        mwu_obs_unobs_p = float(pval)
+
+    return {
+        "constraint": constraint,
+        "n_missense_scored": int(len(mis)),
+        "n_observed_in_gnomad": int(len(obs)),
+        "frac_observed_in_gnomad": round(len(obs) / max(len(mis), 1), 4),
+        "observed_median_score": round(float(obs[score_col].median()), 4) if len(obs) else None,
+        "absent_median_score": round(float(unobs[score_col].median()), 4) if len(unobs) else None,
+        "mwu_p_observed_vs_absent": mwu_obs_unobs_p,
+        "spearman_score_vs_log10_af": spearman_af,
+        "spearman_p": spearman_p,
+        "tier_summary": tier_summary,
+    }
+
+
+def compute_vep_metrics(
+    df: pd.DataFrame,
+    *,
+    score_col: str = "score_clean",
+    low_cutoff: float | None = None,
+) -> dict[str, Any]:
+    """Compute AlphaMissense & REVEL correlations and abundance-vs-pathogenicity discordance quadrants."""
+    mis = df[df["variant_category"] == "missense"].copy()
+    cut = low_cutoff if low_cutoff is not None else 0.75
+
+    def _corr_block(col: str, path_thresh: float, ben_thresh: float) -> dict[str, Any]:
+        sub = mis[[score_col, col, "position", "wt_aa", "variant", "domain"]].dropna(
+            subset=[score_col, col]
+        )
+        if len(sub) < 10:
+            return {"n": int(len(sub))}
+        x = sub[score_col].to_numpy(dtype=float)
+        y = sub[col].to_numpy(dtype=float)
+        r_val, r_p = stats.pearsonr(x, y)
+        rho_val, rho_p = stats.spearmanr(x, y)
+
+        is_low = x < cut
+        is_path = y >= path_thresh
+        is_ben = y <= ben_thresh
+
+        q_conc_lof = int((is_low & is_path).sum())
+        q_disc_nondestab = int((~is_low & is_path).sum())
+        q_conc_ben = int((~is_low & is_ben).sum())
+        q_disc_destab_only = int((is_low & is_ben).sum())
+
+        # Per-domain Spearman
+        dom_corrs: dict[str, dict[str, Any]] = {}
+        if "domain" in sub.columns:
+            for dom, grp in sub.groupby("domain"):
+                if len(grp) >= 15:
+                    dr, _ = stats.spearmanr(grp[score_col], grp[col])
+                    dom_corrs[str(dom)] = {"n": int(len(grp)), "spearman_rho": round(float(dr), 4)}
+
+        # Top discordant residues: predicted pathogenic (high VEP) yet WT-like abundance
+        disc_sub = sub.loc[~is_low & is_path]
+        top_disc_pos: list[dict[str, Any]] = []
+        if not disc_sub.empty:
+            grp_p = (
+                disc_sub.groupby(["position", "wt_aa", "domain"], as_index=False)
+                .agg(
+                    n_discordant=("variant", "count"),
+                    mean_score=(score_col, "mean"),
+                    mean_vep=(col, "mean"),
+                )
+                .sort_values(["n_discordant", "mean_vep"], ascending=[False, False])
+                .head(12)
+            )
+            for r in grp_p.itertuples(index=False):
+                top_disc_pos.append(
+                    {
+                        "residue": f"{r.wt_aa}{int(r.position)}",
+                        "position": int(r.position),
+                        "domain": str(r.domain),
+                        "n_discordant": int(r.n_discordant),
+                        "mean_score": round(float(r.mean_score), 3),
+                        "mean_vep": round(float(r.mean_vep), 3),
+                    }
+                )
+
+        return {
+            "n": int(len(sub)),
+            "pearson_r": round(float(r_val), 4),
+            "pearson_p": float(r_p),
+            "spearman_rho": round(float(rho_val), 4),
+            "spearman_p": float(rho_p),
+            "pathogenic_threshold": path_thresh,
+            "benign_threshold": ben_thresh,
+            "quadrants": {
+                "concordant_lof_destabilizing": q_conc_lof,
+                "discordant_pred_pathogenic_wt_abundance": q_disc_nondestab,
+                "concordant_benign": q_conc_ben,
+                "discordant_low_abundance_pred_benign": q_disc_destab_only,
+            },
+            "domain_spearman": dom_corrs,
+            "top_non_destabilizing_predicted_pathogenic_positions": top_disc_pos,
+        }
+
+    am_stats = _corr_block("am_pathogenicity", path_thresh=0.564, ben_thresh=0.340)
+    rev_stats = _corr_block("revel_score", path_thresh=0.75, ben_thresh=0.25)
+
+    am_rev_rho: float | None = None
+    both = mis[["am_pathogenicity", "revel_score"]].dropna()
+    if len(both) >= 10:
+        rho, _ = stats.spearmanr(both["am_pathogenicity"], both["revel_score"])
+        am_rev_rho = round(float(rho), 4)
+
+    return {
+        "score_low_cutoff_used": round(float(cut), 4),
+        "alphamissense": am_stats,
+        "revel": rev_stats,
+        "alphamissense_vs_revel_spearman": am_rev_rho,
+        "n_both_am_and_revel": int(len(both)),
+    }
+
+
+def annotate_dataset(
+    cleaned_df: pd.DataFrame,
+    cfg: AnalysisConfig,
+    layout: ProjectLayout,
+    *,
+    low_cutoff: float | None = None,
+    high_cutoff: float | None = None,
+    clinvar_skill_json: Path | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Run full annotation pipeline: UniProt/domains, AlphaFold/RSA/SS, ClinVar, gnomAD, AM, REVEL."""
+    from dms_basic_analysis.structure import (
+        analyze_structure_file,
+        write_score_projected_structures,
+    )
+
+    gene = cfg.protein.gene
+    if not gene:
+        raise ValueError("protein.gene must be specified in analysis_config.yaml")
+
+    up_info = fetch_uniprot_and_domains(
+        gene,
+        cfg.protein.uniprot_id,
+        layout.data_reference,
+        custom_domains=cfg.protein.custom_domains or None,
+    )
+    uniprot_id = up_info["uniprot_id"]
+    canonical_seq = up_info["sequence"]
+    domains = up_info["domains"]
+    enst = cfg.protein.ensembl_transcript_id or up_info["ensembl_transcript_id"]
+
+    df = cleaned_df.copy()
+    df["position_int"] = pd.to_numeric(df["position"], errors="coerce")
+    df["domain"] = [
+        assign_domain_for_position(int(p), domains) if np.isfinite(p) else "WT / Global"
+        for p in df["position_int"].to_numpy(dtype=float)
+    ]
+
+    # AlphaFold structure + AlphaMissense
+    cif_path, am_df = fetch_alphafold_and_alphamissense(
+        uniprot_id,
+        layout.data_reference,
+        fetch_structure=cfg.annotations.fetch_structure,
+        fetch_am=cfg.annotations.fetch_alphamissense,
+    )
+    if not am_df.empty:
+        df = df.merge(am_df, on="variant", how="left")
+    else:
+        df["am_pathogenicity"] = np.nan
+        df["am_class"] = ""
+
+    # REVEL (MyVariant.info dbNSFP)
+    if cfg.annotations.fetch_revel:
+        revel_df = fetch_revel_myvariant(
+            gene, canonical_seq, layout.data_reference, ensembl_transcript_id=enst
+        )
+        df = df.merge(revel_df[["variant", "revel_score"]], on="variant", how="left")
+    else:
+        df["revel_score"] = np.nan
+
+    # gnomAD v4 + embedded ClinVar
+    gnomad_meta: dict[str, Any] = {}
+    cv_from_gnomad = pd.DataFrame()
+    if cfg.annotations.fetch_gnomad:
+        gnomad_meta, gnomad_df, cv_from_gnomad = fetch_gnomad_gene_data(
+            gene, canonical_seq, layout.data_reference
+        )
+        df = df.merge(gnomad_df, on="variant", how="left")
+        df["gnomad_af"] = df["gnomad_af"].fillna(0.0)
+        df["gnomad_ac"] = df["gnomad_ac"].fillna(0).astype(int)
+        df["gnomad_hom"] = df["gnomad_hom"].fillna(0).astype(int)
+    else:
+        df["gnomad_af"] = np.nan
+        df["gnomad_ac"] = 0
+        df["gnomad_hom"] = 0
+
+    # ClinVar: merge NCBI ClinVar (or skill JSON) with gnomAD's ClinVar table (keeping higher-star entry)
+    cv_ncbi = pd.DataFrame()
+    try:
+        cv_ncbi = fetch_clinvar_ncbi(
+            gene, canonical_seq, layout.data_reference, skill_summary_json=clinvar_skill_json
+        )
+    except Exception:
+        pass
+
+    cv_frames = [f for f in (cv_ncbi, cv_from_gnomad) if not f.empty]
+    if cv_frames:
+        cv_merged = _deduplicate_clinvar_rows(
+            pd.concat(cv_frames, ignore_index=True).to_dict(orient="records")
+        )
+        df = df.merge(cv_merged, on="variant", how="left")
+    else:
+        for col in ("clinvar_id", "clinvar_sig_raw", "clinvar_class", "clinvar_review_status"):
+            df[col] = ""
+        df["clinvar_stars"] = np.nan
+
+    # Structural analysis (RSA, burial, secondary structure, pLDDT)
+    struct_res = pd.DataFrame()
+    struct_stats: dict[str, Any] = {}
+    if cif_path and cif_path.exists():
+        struct_res, atom_df = analyze_structure_file(
+            cif_path,
+            chain_id=None,
+            buried_rsa_threshold=cfg.annotations.buried_rsa_threshold,
+            ordered_plddt_threshold=cfg.annotations.ordered_plddt_threshold,
+        )
+        df = df.merge(
+            struct_res[
+                ["position", "sasa", "rsa", "plddt", "secondary_structure", "burial_class", "order_class"]
+            ],
+            left_on="position_int",
+            right_on="position",
+            how="left",
+            suffixes=("", "_struct"),
+        )
+        if "position_struct" in df.columns:
+            df = df.drop(columns=["position_struct"])
+
+    # Build per-position summary table across 1..L
+    prot_len = cfg.protein.protein_length or up_info["length"] or int(df["position_int"].max())
+    mis = df[df["variant_category"] == "missense"].copy()
+    syn = df[df["variant_category"] == "synonymous"].copy()
+    dels = df[df["variant_category"] == "3nt deletion"].copy()
+    nons = df[df["variant_category"] == "nonsense"].copy()
+
+    pos_rows: list[dict[str, Any]] = []
+    mis_by_pos = {int(k): g for k, g in mis.dropna(subset=["position_int"]).groupby("position_int")}
+    syn_by_pos = syn.dropna(subset=["position_int"]).groupby("position_int")["score_clean"].mean().to_dict()
+    del_by_pos = dels.dropna(subset=["position_int"]).groupby("position_int")["score_clean"].mean().to_dict()
+    non_by_pos = nons.dropna(subset=["position_int"]).groupby("position_int")["score_clean"].mean().to_dict()
+    struct_by_pos = (
+        struct_res.set_index("position").to_dict(orient="index") if not struct_res.empty else {}
+    )
+
+    min_stars = cfg.annotations.clinvar_min_stars
+    for pos in range(1, prot_len + 1):
+        wt_aa = canonical_seq[pos - 1] if 1 <= pos <= len(canonical_seq) else ""
+        g = mis_by_pos.get(pos)
+        st = struct_by_pos.get(pos, {})
+        if g is not None and not g.empty:
+            sc = g["score_clean"].dropna()
+            mean_sc = float(sc.mean()) if len(sc) else np.nan
+            med_sc = float(sc.median()) if len(sc) else np.nan
+            min_sc = float(sc.min()) if len(sc) else np.nan
+            max_sc = float(sc.max()) if len(sc) else np.nan
+            frac_low = float((sc < low_cutoff).mean()) if (low_cutoff is not None and len(sc)) else np.nan
+            mean_am = float(g["am_pathogenicity"].dropna().mean()) if g["am_pathogenicity"].notna().any() else np.nan
+            mean_rev = float(g["revel_score"].dropna().mean()) if g["revel_score"].notna().any() else np.nan
+            cv_hi = g[g["clinvar_stars"].fillna(-1) >= min_stars]
+            n_plp = int((cv_hi["clinvar_class"] == "P/LP").sum())
+            n_blb = int((cv_hi["clinvar_class"] == "B/LB").sum())
+            n_gn = int((pd.to_numeric(g["gnomad_af"], errors="coerce").fillna(0) > 0).sum())
+            n_mis = int(len(sc))
+        else:
+            mean_sc = med_sc = min_sc = max_sc = frac_low = mean_am = mean_rev = np.nan
+            n_plp = n_blb = n_gn = n_mis = 0
+
+        pos_rows.append(
+            {
+                "position": pos,
+                "wt_aa": wt_aa,
+                "domain": assign_domain_for_position(pos, domains),
+                "n_missense": n_mis,
+                "mean_score": mean_sc,
+                "median_score": med_sc,
+                "min_score": min_sc,
+                "max_score": max_sc,
+                "frac_low": frac_low,
+                "syn_score": syn_by_pos.get(float(pos), np.nan),
+                "del_score": del_by_pos.get(float(pos), np.nan),
+                "nonsense_score": non_by_pos.get(float(pos), np.nan),
+                "sasa": st.get("sasa", np.nan),
+                "rsa": st.get("rsa", np.nan),
+                "plddt": st.get("plddt", np.nan),
+                "secondary_structure": st.get("secondary_structure", ""),
+                "burial_class": st.get("burial_class", ""),
+                "order_class": st.get("order_class", ""),
+                "mean_am": mean_am,
+                "mean_revel": mean_rev,
+                "n_clinvar_plp": n_plp,
+                "n_clinvar_blb": n_blb,
+                "n_gnomad": n_gn,
+            }
+        )
+
+    pos_df = pd.DataFrame(pos_rows)
+
+    # Write score-projected 3D structures (.cif and .pdb)
+    proj_cif = layout.data_processed / f"{gene}_structure_scores.cif"
+    proj_pdb = layout.data_processed / f"{gene}_structure_scores.pdb"
+    if cif_path and cif_path.exists():
+        pos_score_map = {
+            int(r.position): float(r.mean_score)
+            for r in pos_df.itertuples(index=False)
+            if np.isfinite(r.mean_score)
+        }
+        write_score_projected_structures(
+            cif_path,
+            atom_df,
+            pos_score_map,
+            out_cif=proj_cif,
+            out_pdb=proj_pdb,
+        )
+        # Compute structure-function correlation stats
+        p_valid = pos_df.dropna(subset=["mean_score", "rsa", "plddt"])
+        if len(p_valid) >= 10:
+            rho_rsa, p_rsa = stats.spearmanr(p_valid["mean_score"], p_valid["rsa"])
+            rho_plddt, p_plddt = stats.spearmanr(p_valid["mean_score"], p_valid["plddt"])
+            bur = p_valid.loc[p_valid["burial_class"] == "buried", "mean_score"]
+            exp = p_valid.loc[p_valid["burial_class"] == "exposed", "mean_score"]
+            ord_s = p_valid.loc[p_valid["order_class"] == "ordered", "mean_score"]
+            dis_s = p_valid.loc[p_valid["order_class"] == "disordered", "mean_score"]
+            mwu_bur = float(stats.mannwhitneyu(bur, exp).pvalue) if len(bur) >= 3 and len(exp) >= 3 else None
+            mwu_ord = float(stats.mannwhitneyu(ord_s, dis_s).pvalue) if len(ord_s) >= 3 and len(dis_s) >= 3 else None
+            struct_stats = {
+                "structure_source": cif_path.name,
+                "projected_cif": str(proj_cif),
+                "projected_pdb": str(proj_pdb),
+                "n_positions_mapped": int(len(p_valid)),
+                "spearman_score_vs_rsa": round(float(rho_rsa), 4),
+                "p_score_vs_rsa": float(p_rsa),
+                "spearman_score_vs_plddt": round(float(rho_plddt), 4),
+                "p_score_vs_plddt": float(p_plddt),
+                "buried_median_score": round(float(bur.median()), 4) if len(bur) else None,
+                "exposed_median_score": round(float(exp.median()), 4) if len(exp) else None,
+                "mwu_p_buried_vs_exposed": mwu_bur,
+                "ordered_median_score": round(float(ord_s.median()), 4) if len(ord_s) else None,
+                "disordered_median_score": round(float(dis_s.median()), 4) if len(dis_s) else None,
+                "mwu_p_ordered_vs_disordered": mwu_ord,
+                "domain_summary": [
+                    {
+                        "domain": str(dom),
+                        "n_positions_scored": int(len(g)),
+                        "median_pos_score": round(float(g["mean_score"].median()), 4),
+                        "mean_rsa": round(float(g["rsa"].mean()), 3) if g["rsa"].notna().any() else None,
+                        "mean_plddt": round(float(g["plddt"].mean()), 1) if g["plddt"].notna().any() else None,
+                    }
+                    for dom, g in pos_df.dropna(subset=["mean_score"]).groupby("domain")
+                ],
+            }
+
+    clinvar_stats = compute_clinvar_metrics(
+        df,
+        min_stars=cfg.annotations.clinvar_min_stars,
+        low_cutoff=low_cutoff,
+        high_cutoff=high_cutoff,
+    )
+    gnomad_stats = compute_gnomad_metrics(
+        df, gnomad_meta.get("constraint", {}), low_cutoff=low_cutoff
+    )
+    vep_stats = compute_vep_metrics(df, low_cutoff=low_cutoff)
+
+    summary = {
+        "uniprot": {
+            "uniprot_id": uniprot_id,
+            "gene": gene,
+            "length": prot_len,
+            "ensembl_gene_id": gnomad_meta.get("gene_id") or up_info["ensembl_gene_id"],
+            "ensembl_transcript_id": gnomad_meta.get("mane_transcript_id") or enst,
+            "domains": domains,
+            "functional_sites": up_info["functional_sites"][:25],
+            "pdbs": up_info["pdbs"][:10],
+            "function_summary": up_info["function_summary"],
+        },
+        "structure": struct_stats,
+        "clinvar": clinvar_stats,
+        "gnomad": gnomad_stats,
+        "vep": vep_stats,
+    }
+
+    df = df.drop(columns=["position_int"], errors="ignore")
+    return df, pos_df, summary
