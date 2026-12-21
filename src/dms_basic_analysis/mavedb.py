@@ -13,11 +13,19 @@ import pandas as pd
 import requests
 import yaml
 
-from dms_basic_analysis.annotate import AA1_TO_3
+from dms_basic_analysis.annotate import AA1_TO_3, AA3_TO_1
 from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
 
 DEFAULT_MAVEDB_API = "https://api.mavedb.org/api/v1"
 DEFAULT_MAVEDB_WEB = "https://www.mavedb.org"
+
+_REFSEQ_CHR_RE = re.compile(r"^NC_0*(\d+)\.\d+:g\.(\d+)([ACGT])>([ACGT])$")
+_CDNA_SNV_RE = re.compile(r":(c\.\d+[ACGT]>[ACGT])$")
+_MAVEHGVS_SUB_RE = re.compile(r"^p\.([A-Z][a-z]{2})(\d+)([A-Z][a-z]{2}|Ter|=|del)$")
+_MAVEHGVS_DELINS_RE = re.compile(
+    r"^p\.([A-Z][a-z]{2})(\d+)(?:_([A-Z][a-z]{2})(\d+))?delins((?:[A-Z][a-z]{2}|Ter)+)$"
+)
+_MAVEHGVS_AA3_TOKEN_RE = re.compile(r"[A-Z][a-z]{2}|Ter")
 
 _SINGLE_MISSENSE_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY*])$")
 _SINGLE_DEL_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)-$")
@@ -596,16 +604,89 @@ def delete_mavedb_draft(
     return {"deleted": deleted}
 
 
+def _refseq_genomic_snv_to_vid(hgvs_g: str) -> str | None:
+    """Convert RefSeq GRCh38 SNV HGVS (e.g. `NC_000012.12:g.11885974T>C`) to `12-11885974-T-C`."""
+    m = _REFSEQ_CHR_RE.match(str(hgvs_g or "").strip())
+    if not m:
+        return None
+    chr_num = int(m.group(1))
+    if 1 <= chr_num <= 22:
+        chrom = str(chr_num)
+    elif chr_num == 23:
+        chrom = "X"
+    elif chr_num == 24:
+        chrom = "Y"
+    elif chr_num == 12920:
+        chrom = "MT"
+    else:
+        return None
+    return f"{chrom}-{int(m.group(2))}-{m.group(3)}-{m.group(4)}"
+
+
+def mavehgvs_pro_to_short(hgvs_pro: str) -> str:
+    """Convert a MaveHGVS `hgvs_pro` string back to `seqtoscore` short notation (e.g. `p.Arg369Trp` -> `R369W`)."""
+    s = str(hgvs_pro or "").strip()
+    if ":" in s:
+        s = s.rsplit(":", 1)[-1]
+    s = s.replace("(", "").replace(")", "")
+    if s in {"_wt", "p.="}:
+        return "WT"
+    m = _MAVEHGVS_SUB_RE.match(s)
+    if m:
+        wt3, pos, mut3 = m.groups()
+        wt1 = AA3_TO_1.get(wt3)
+        if not wt1:
+            return s
+        if mut3 == "=":
+            return f"{wt1}{pos}{wt1}"
+        if mut3 == "Ter":
+            return f"{wt1}{pos}*"
+        if mut3 == "del":
+            return f"{wt1}{pos}-"
+        mut1 = AA3_TO_1.get(mut3)
+        return f"{wt1}{pos}{mut1}" if mut1 else s
+    m_di = _MAVEHGVS_DELINS_RE.match(s)
+    if m_di:
+        w1_3, p1, w2_3, p2, ins_str = m_di.groups()
+        w1 = AA3_TO_1.get(w1_3)
+        tokens = _MAVEHGVS_AA3_TOKEN_RE.findall(ins_str)
+        ins1 = "".join("*" if t == "Ter" else AA3_TO_1.get(t, "") for t in tokens)
+        if w1 and ins1 and len(ins1) == len(tokens):
+            if w2_3 and p2:
+                w2 = AA3_TO_1.get(w2_3)
+                if w2:
+                    return f"{w1}{p1}_{w2}{p2}delins{ins1}"
+            else:
+                return f"{w1}{p1}delins{ins1}"
+    return s
+
+
 def parse_variant_details_ndjson(ndjson_text: str) -> pd.DataFrame:
-    """Parse MaveDB `/score-sets/{urn}/variant-details` NDJSON into a flat summary DataFrame."""
+    """Parse MaveDB `/score-sets/{urn}/variant-details` NDJSON into a flat summary DataFrame.
+
+    Extracts both the primary `mapped` triple AND the full cross-layer `alleles` equivalence class
+    (reverse-translated genomic GRCh38 SNVs, cDNA SNVs) and `annotations` (ClinVar, gnomAD, VEP).
+    """
     cols = [
         "mavedb_variant_urn",
+        "variant",
         "target_hgvs",
         "reference_hgvs",
         "assay_level",
         "mapped_protein",
         "mapped_cdna",
         "mapped_genomic",
+        "mavedb_grch38_snv_ids",
+        "mavedb_genomic_hgvs_all",
+        "mavedb_hgvs_c_snvs",
+        "mavedb_cdna_hgvs_all",
+        "mavedb_n_genomic_alleles",
+        "mavedb_n_snv_alleles",
+        "mavedb_clinvar_ids",
+        "mavedb_clinvar_sigs",
+        "mavedb_gnomad_ids",
+        "mavedb_gnomad_max_af",
+        "mavedb_vep_transcripts",
         "clingen_allele_id",
         "pre_mapped_vrs_id",
         "post_mapped_vrs_id",
@@ -623,23 +704,452 @@ def parse_variant_details_ndjson(ndjson_text: str) -> pd.DataFrame:
                 return str(slot.get("hgvs") or slot.get("value") or "")
             return str(slot or "")
 
+        mapped_pro = _hgvs_val(mapped.get("protein"))
+        mapped_cdna = _hgvs_val(mapped.get("cdna"))
+        mapped_gen = _hgvs_val(mapped.get("genomic"))
+        target_hgvs = str(obj.get("targetHgvs") or "")
+        short_var = mavehgvs_pro_to_short(target_hgvs or mapped_pro)
+
+        genomic_hgvs_set: set[str] = set()
+        genomic_snv_vids: set[str] = set()
+        cdna_hgvs_set: set[str] = set()
+        cdna_snv_set: set[str] = set()
+
+        if mapped_gen:
+            genomic_hgvs_set.add(mapped_gen)
+            vid = _refseq_genomic_snv_to_vid(mapped_gen)
+            if vid:
+                genomic_snv_vids.add(vid)
+        if mapped_cdna:
+            cdna_hgvs_set.add(mapped_cdna)
+            mc = _CDNA_SNV_RE.search(mapped_cdna)
+            if mc:
+                cdna_snv_set.add(mc.group(1))
+
+        alleles_map = obj.get("alleles") or {}
+        if isinstance(alleles_map, dict):
+            for a_info in alleles_map.values():
+                if not isinstance(a_info, dict):
+                    continue
+                lvl = str(a_info.get("level") or "").lower()
+                ah = str(a_info.get("hgvs") or "").strip()
+                if not ah:
+                    continue
+                if lvl == "genomic":
+                    genomic_hgvs_set.add(ah)
+                    vid = _refseq_genomic_snv_to_vid(ah)
+                    if vid:
+                        genomic_snv_vids.add(vid)
+                elif lvl == "cdna":
+                    cdna_hgvs_set.add(ah)
+                    mc = _CDNA_SNV_RE.search(ah)
+                    if mc:
+                        cdna_snv_set.add(mc.group(1))
+
+        clinvar_ids: set[str] = set()
+        clinvar_sigs: set[str] = set()
+        gnomad_ids: set[str] = set()
+        gnomad_afs: list[float] = []
+        vep_txs: set[str] = set()
+
+        ann_map = obj.get("annotations") or {}
+        if isinstance(ann_map, dict):
+            for a_ann in ann_map.values():
+                if not isinstance(a_ann, dict):
+                    continue
+                for cv in a_ann.get("clinvar") or []:
+                    if not isinstance(cv, dict):
+                        continue
+                    vid_c = str(cv.get("clinvarVariationId") or cv.get("clinvarAlleleId") or "").strip()
+                    if vid_c:
+                        clinvar_ids.add(vid_c)
+                    sig_c = str(cv.get("clinicalSignificance") or "").strip()
+                    if sig_c:
+                        clinvar_sigs.add(sig_c)
+                gn = a_ann.get("gnomad")
+                if isinstance(gn, dict):
+                    gid = str(gn.get("dbIdentifier") or "").strip()
+                    if gid:
+                        gnomad_ids.add(gid)
+                    af = gn.get("alleleFrequency")
+                    if af is not None:
+                        try:
+                            gnomad_afs.append(float(af))
+                        except (TypeError, ValueError):
+                            pass
+                vep = a_ann.get("vep")
+                if isinstance(vep, dict):
+                    tx = str(vep.get("matchedTranscript") or "").strip()
+                    if tx:
+                        vep_txs.add(tx)
+
         pre_m = obj.get("preMapped") or {}
         post_m = obj.get("postMapped") or {}
         rows.append(
             {
                 "mavedb_variant_urn": str(obj.get("urn") or ""),
-                "target_hgvs": str(obj.get("targetHgvs") or ""),
+                "variant": short_var,
+                "target_hgvs": target_hgvs,
                 "reference_hgvs": str(obj.get("referenceHgvs") or ""),
                 "assay_level": str(obj.get("assayLevel") or ""),
-                "mapped_protein": _hgvs_val(mapped.get("protein")),
-                "mapped_cdna": _hgvs_val(mapped.get("cdna")),
-                "mapped_genomic": _hgvs_val(mapped.get("genomic")),
+                "mapped_protein": mapped_pro,
+                "mapped_cdna": mapped_cdna,
+                "mapped_genomic": mapped_gen,
+                "mavedb_grch38_snv_ids": ";".join(sorted(genomic_snv_vids)),
+                "mavedb_genomic_hgvs_all": ";".join(sorted(genomic_hgvs_set)),
+                "mavedb_hgvs_c_snvs": ";".join(sorted(cdna_snv_set)),
+                "mavedb_cdna_hgvs_all": ";".join(sorted(cdna_hgvs_set)),
+                "mavedb_n_genomic_alleles": len(genomic_hgvs_set),
+                "mavedb_n_snv_alleles": len(genomic_snv_vids),
+                "mavedb_clinvar_ids": ";".join(sorted(clinvar_ids)),
+                "mavedb_clinvar_sigs": ";".join(sorted(clinvar_sigs)),
+                "mavedb_gnomad_ids": ";".join(sorted(gnomad_ids)),
+                "mavedb_gnomad_max_af": max(gnomad_afs) if gnomad_afs else None,
+                "mavedb_vep_transcripts": ";".join(sorted(vep_txs)),
                 "clingen_allele_id": str(obj.get("clingenAlleleId") or ""),
                 "pre_mapped_vrs_id": str(pre_m.get("id") or "") if isinstance(pre_m, dict) else "",
                 "post_mapped_vrs_id": str(post_m.get("id") or "") if isinstance(post_m, dict) else "",
             }
         )
     return pd.DataFrame(rows, columns=cols)
+
+
+def _split_semi(val: Any) -> set[str]:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return set()
+    s = str(val).strip()
+    if not s or s.lower() == "nan":
+        return set()
+    return {tok.strip() for tok in s.split(";") if tok.strip()}
+
+
+def compare_local_vs_mavedb_mappings(
+    layout: ProjectLayout,
+    annotations_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Pressure-test local MANE Select GRCh38 SNV, ClinVar, and gnomAD mappings against MaveDB.
+
+    Writes `mapping_comparison_summary.json` and `mapping_discrepancies.tsv` inside `annotations_dir`.
+    """
+    ann_dir = (annotations_dir or (layout.root / "mavedb" / "annotations")).expanduser().resolve()
+    vd_path = ann_dir / "variant_details.ndjson"
+    summary_tsv = ann_dir / "mavedb_variant_summary.tsv"
+    if vd_path.exists():
+        mdb_df = parse_variant_details_ndjson(vd_path.read_text(encoding="utf-8"))
+        mdb_df.to_csv(summary_tsv, sep="\t", index=False)
+    elif summary_tsv.exists():
+        mdb_df = pd.read_csv(summary_tsv, sep="\t")
+    else:
+        raise FileNotFoundError(
+            f"Missing MaveDB variant details in {ann_dir}. Run `dms-analysis mavedb fetch-annotations` first."
+        )
+
+    local_ann_path = layout.data_processed / "variant_scores_annotated.tsv"
+    if not local_ann_path.exists():
+        raise FileNotFoundError(
+            f"Missing local annotated scores table ({local_ann_path}). Run `dms-analysis annotate` first."
+        )
+    local_df = pd.read_csv(local_ann_path, sep="\t")
+
+    # Also build variant_urn -> short variant map for clinical_controls.json / gnomad_variants.json fallback
+    urn_to_var = dict(zip(mdb_df["mavedb_variant_urn"].astype(str), mdb_df["variant"].astype(str)))
+    cc_vars: dict[str, set[str]] = {}
+    cc_path = ann_dir / "clinical_controls.json"
+    if cc_path.exists():
+        cc_raw = json.loads(cc_path.read_text(encoding="utf-8"))
+        if isinstance(cc_raw, list):
+            for rec in cc_raw:
+                sig = str(rec.get("clinicalSignificance") or "").strip()
+                for lnk in rec.get("clinvarLinks") or []:
+                    vshort = urn_to_var.get(str(lnk.get("variantUrn") or ""))
+                    if vshort:
+                        cc_vars.setdefault(vshort, set()).add(sig or str(rec.get("dbIdentifier") or ""))
+
+    gn_vars: dict[str, set[str]] = {}
+    gn_path = ann_dir / "gnomad_variants.json"
+    if gn_path.exists():
+        gn_raw = json.loads(gn_path.read_text(encoding="utf-8"))
+        if isinstance(gn_raw, list):
+            for rec in gn_raw:
+                gid = str(rec.get("dbIdentifier") or "").strip()
+                for lnk in rec.get("variantLinks") or []:
+                    vshort = urn_to_var.get(str(lnk.get("variantUrn") or ""))
+                    if vshort and gid:
+                        gn_vars.setdefault(vshort, set()).add(gid)
+
+    # Deduplicate MaveDB rows by short variant
+    mdb_by_var = mdb_df.drop_duplicates(subset=["variant"], keep="first").set_index("variant")
+
+    # Compute expected exportable variants from local_df
+    local_exportable: dict[str, dict[str, Any]] = {}
+    for rec in local_df.to_dict(orient="records"):
+        v_short = str(rec.get("variant") or "").strip()
+        mhgvs = to_mavehgvs_pro(
+            v_short,
+            variant_category=str(rec.get("variant_category") or ""),
+            hgvs_p=str(rec.get("hgvs_p") or ""),
+        )
+        if mhgvs is not None and pd.notna(rec.get("score_clean")):
+            local_exportable[v_short] = rec
+
+    discrepancies: list[dict[str, Any]] = []
+
+    # 1. Coverage check
+    unmapped_by_mavedb: list[str] = []
+    for v_short, rec in local_exportable.items():
+        if v_short not in mdb_by_var.index:
+            unmapped_by_mavedb.append(v_short)
+            if v_short != "WT":
+                discrepancies.append(
+                    {
+                        "variant": v_short,
+                        "category": str(rec.get("variant_category") or ""),
+                        "check": "coverage_unmapped_in_mavedb",
+                        "local_value": str(rec.get("grch38_snv_ids") or ""),
+                        "mavedb_value": "",
+                    }
+                )
+
+    # 2. Genomic SNV & cDNA SNV & ClinVar & gnomAD comparison on overlapping variants
+    n_overlap = 0
+    n_both_snv_exact = 0
+    n_local_subset_mavedb = 0
+    n_mavedb_subset_local = 0
+    n_snv_mismatch = 0
+    n_local_snv_mavedb_none = 0
+    n_mavedb_snv_local_none = 0
+    n_both_mnv_only = 0
+
+    n_cdna_both_exact = 0
+    n_cdna_mismatch = 0
+
+    n_cv_both = 0
+    n_cv_local_only = 0
+    n_cv_mavedb_only = 0
+
+    n_gn_both = 0
+    n_gn_local_only = 0
+    n_gn_mavedb_only = 0
+    n_gn_vid_exact = 0
+
+    for v_short, rec in local_exportable.items():
+        if v_short not in mdb_by_var.index:
+            continue
+        n_overlap += 1
+        cat = str(rec.get("variant_category") or "")
+        mrow = mdb_by_var.loc[v_short]
+
+        # Genomic GRCh38 SNV set comparison (missense / synonymous / nonsense)
+        if cat in {"missense", "synonymous", "nonsense"}:
+            loc_snvs = _split_semi(rec.get("grch38_snv_ids"))
+            mdb_snvs = _split_semi(mrow.get("mavedb_grch38_snv_ids"))
+            if loc_snvs and mdb_snvs:
+                if loc_snvs == mdb_snvs:
+                    n_both_snv_exact += 1
+                elif loc_snvs < mdb_snvs:
+                    n_local_subset_mavedb += 1
+                    discrepancies.append(
+                        {
+                            "variant": v_short,
+                            "category": cat,
+                            "check": "grch38_snv_local_subset",
+                            "local_value": ";".join(sorted(loc_snvs)),
+                            "mavedb_value": ";".join(sorted(mdb_snvs)),
+                        }
+                    )
+                elif mdb_snvs < loc_snvs:
+                    n_mavedb_subset_local += 1
+                    discrepancies.append(
+                        {
+                            "variant": v_short,
+                            "category": cat,
+                            "check": "grch38_snv_mavedb_subset",
+                            "local_value": ";".join(sorted(loc_snvs)),
+                            "mavedb_value": ";".join(sorted(mdb_snvs)),
+                        }
+                    )
+                else:
+                    n_snv_mismatch += 1
+                    discrepancies.append(
+                        {
+                            "variant": v_short,
+                            "category": cat,
+                            "check": "grch38_snv_mismatch",
+                            "local_value": ";".join(sorted(loc_snvs)),
+                            "mavedb_value": ";".join(sorted(mdb_snvs)),
+                        }
+                    )
+            elif loc_snvs and not mdb_snvs:
+                n_local_snv_mavedb_none += 1
+                discrepancies.append(
+                    {
+                        "variant": v_short,
+                        "category": cat,
+                        "check": "grch38_snv_local_only",
+                        "local_value": ";".join(sorted(loc_snvs)),
+                        "mavedb_value": str(mrow.get("mavedb_genomic_hgvs_all") or ""),
+                    }
+                )
+            elif mdb_snvs and not loc_snvs:
+                n_mavedb_snv_local_none += 1
+                discrepancies.append(
+                    {
+                        "variant": v_short,
+                        "category": cat,
+                        "check": "grch38_snv_mavedb_only",
+                        "local_value": "",
+                        "mavedb_value": ";".join(sorted(mdb_snvs)),
+                    }
+                )
+            else:
+                n_both_mnv_only += 1
+
+            # cDNA SNV comparison (when both have c. SNVs)
+            loc_c = _split_semi(rec.get("hgvs_c_snvs"))
+            mdb_c = _split_semi(mrow.get("mavedb_hgvs_c_snvs"))
+            if loc_c and mdb_c:
+                if loc_c == mdb_c:
+                    n_cdna_both_exact += 1
+                else:
+                    n_cdna_mismatch += 1
+                    discrepancies.append(
+                        {
+                            "variant": v_short,
+                            "category": cat,
+                            "check": "cdna_snv_mismatch",
+                            "local_value": ";".join(sorted(loc_c)),
+                            "mavedb_value": ";".join(sorted(mdb_c)),
+                        }
+                    )
+
+        # ClinVar presence check (missense)
+        if cat == "missense":
+            loc_cv = str(rec.get("clinvar_class") or "").strip()
+            has_loc_cv = bool(loc_cv and loc_cv.lower() != "nan")
+            mdb_cv_set = _split_semi(mrow.get("mavedb_clinvar_sigs")) | cc_vars.get(v_short, set())
+            has_mdb_cv = bool(mdb_cv_set)
+            if has_loc_cv and has_mdb_cv:
+                n_cv_both += 1
+            elif has_loc_cv and not has_mdb_cv:
+                n_cv_local_only += 1
+                discrepancies.append(
+                    {
+                        "variant": v_short,
+                        "category": cat,
+                        "check": "clinvar_local_only",
+                        "local_value": f"{loc_cv} ({rec.get('clinvar_stars', '')}*)",
+                        "mavedb_value": "",
+                    }
+                )
+            elif has_mdb_cv and not has_loc_cv:
+                n_cv_mavedb_only += 1
+                discrepancies.append(
+                    {
+                        "variant": v_short,
+                        "category": cat,
+                        "check": "clinvar_mavedb_only",
+                        "local_value": "",
+                        "mavedb_value": ";".join(sorted(mdb_cv_set)),
+                    }
+                )
+
+            # gnomAD presence check (missense)
+            loc_af = pd.to_numeric(rec.get("gnomad_af"), errors="coerce")
+            has_loc_gn = bool(pd.notna(loc_af) and float(loc_af) > 0)
+            mdb_gn_ids = _split_semi(mrow.get("mavedb_gnomad_ids")) | gn_vars.get(v_short, set())
+            has_mdb_gn = bool(mdb_gn_ids)
+            if has_loc_gn and has_mdb_gn:
+                n_gn_both += 1
+                loc_gid = str(rec.get("gnomad_variant_id") or "").strip()
+                if loc_gid and loc_gid in mdb_gn_ids:
+                    n_gn_vid_exact += 1
+            elif has_loc_gn and not has_mdb_gn:
+                n_gn_local_only += 1
+                discrepancies.append(
+                    {
+                        "variant": v_short,
+                        "category": cat,
+                        "check": "gnomad_local_only",
+                        "local_value": f"{rec.get('gnomad_variant_id', '')} (AF={float(loc_af):.2e})",
+                        "mavedb_value": "",
+                    }
+                )
+            elif has_mdb_gn and not has_loc_gn:
+                n_gn_mavedb_only += 1
+                discrepancies.append(
+                    {
+                        "variant": v_short,
+                        "category": cat,
+                        "check": "gnomad_mavedb_only",
+                        "local_value": "",
+                        "mavedb_value": ";".join(sorted(mdb_gn_ids)),
+                    }
+                )
+
+    n_both_had_snv = n_both_snv_exact + n_local_subset_mavedb + n_mavedb_subset_local + n_snv_mismatch
+    snv_exact_rate = (n_both_snv_exact / n_both_had_snv) if n_both_had_snv else None
+    mavedb_has_genomic_layer = (n_both_had_snv + n_mavedb_snv_local_none) > 0
+
+    if n_snv_mismatch > 0 or n_cdna_mismatch > 0:
+        verdict = "FAIL"
+    elif (
+        n_local_subset_mavedb > 0
+        or n_mavedb_subset_local > 0
+        or n_mavedb_snv_local_none > 0
+        or (mavedb_has_genomic_layer and n_local_snv_mavedb_none > 0)
+    ):
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+
+    disc_df = pd.DataFrame(
+        discrepancies,
+        columns=["variant", "category", "check", "local_value", "mavedb_value"],
+    )
+    disc_tsv = ann_dir / "mapping_discrepancies.tsv"
+    disc_df.to_csv(disc_tsv, sep="\t", index=False)
+
+    summary = {
+        "verdict": verdict,
+        "coverage": {
+            "n_local_exportable": len(local_exportable),
+            "n_mavedb_mapped": int(len(mdb_by_var)),
+            "n_overlap": n_overlap,
+            "n_unmapped_by_mavedb": len(unmapped_by_mavedb),
+            "unmapped_sample": unmapped_by_mavedb[:20],
+        },
+        "genomic_grch38_snv": {
+            "mavedb_populated_genomic_layer": mavedb_has_genomic_layer,
+            "n_both_snv_exact_match": n_both_snv_exact,
+            "n_local_subset_of_mavedb": n_local_subset_mavedb,
+            "n_mavedb_subset_of_local": n_mavedb_subset_local,
+            "n_snv_coordinate_mismatch": n_snv_mismatch,
+            "n_local_snv_mavedb_none": n_local_snv_mavedb_none,
+            "n_mavedb_snv_local_none": n_mavedb_snv_local_none,
+            "n_both_mnv_only": n_both_mnv_only,
+            "snv_exact_agreement_rate": round(snv_exact_rate, 6) if snv_exact_rate is not None else None,
+        },
+        "cdna_snv": {
+            "n_both_exact_match": n_cdna_both_exact,
+            "n_mismatch": n_cdna_mismatch,
+        },
+        "clinvar_missense": {
+            "n_both": n_cv_both,
+            "n_local_only": n_cv_local_only,
+            "n_mavedb_only": n_cv_mavedb_only,
+        },
+        "gnomad_missense": {
+            "n_both": n_gn_both,
+            "n_vid_exact_match": n_gn_vid_exact,
+            "n_local_only": n_gn_local_only,
+            "n_mavedb_only": n_gn_mavedb_only,
+        },
+        "n_total_discrepancy_rows": int(len(disc_df)),
+        "discrepancies_tsv": str(disc_tsv),
+        "summary_json": str(ann_dir / "mapping_comparison_summary.json"),
+    }
+    (ann_dir / "mapping_comparison_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
 def fetch_mavedb_annotations(

@@ -24,9 +24,11 @@ from dms_basic_analysis.annotate import (
 from dms_basic_analysis.clustering import AA_ORDER, cluster_positions
 from dms_basic_analysis.config import AnalysisConfig, ClusteringConfig, FilterConfig, ProjectLayout
 from dms_basic_analysis.mavedb import (
+    compare_local_vs_mavedb_mappings,
     delete_mavedb_draft,
     export_mavedb_bundle,
     fetch_mavedb_annotations,
+    mavehgvs_pro_to_short,
     parse_variant_details_ndjson,
     to_mavehgvs_pro,
     upload_mavedb_draft,
@@ -535,17 +537,42 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
             if url.endswith("/licenses/active"):
                 return _FakeResp([{"id": 5, "shortName": "CC0 1.0"}])
             if url.endswith("/variant-details"):
-                nd = json.dumps(
-                    {
-                        "urn": "tmp:00000099-a-1#1",
-                        "targetHgvs": "p.Arg369Trp",
-                        "referenceHgvs": "NP_001978.1:p.Arg369Trp",
-                        "assayLevel": "protein",
-                        "mapped": {"protein": {"hgvs": "NP_001978.1:p.Arg369Trp"}},
-                        "clingenAlleleId": "CA12345",
-                        "preMapped": {"id": "ga4gh:VA.pre"},
-                        "postMapped": {"id": "ga4gh:VA.post"},
-                    }
+                nd = "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "urn": "tmp:00000099-a-1#1",
+                                "targetHgvs": "p.Arg369Trp",
+                                "referenceHgvs": "NP_001978.1:p.Arg369Trp",
+                                "assayLevel": "protein",
+                                "mapped": {"protein": {"hgvs": "NP_001978.1:p.Arg369Trp"}},
+                                "alleles": {
+                                    "ga4gh:VA.g1": {"level": "genomic", "hgvs": "NC_000012.12:g.11885974C>T", "isFocus": False},
+                                    "ga4gh:VA.c1": {"level": "cdna", "hgvs": "NM_001987.5:c.1105C>T", "isFocus": False},
+                                },
+                                "annotations": {
+                                    "ga4gh:VA.g1": {
+                                        "clinvar": [{"clinvarVariationId": "12345", "clinicalSignificance": "Pathogenic"}],
+                                        "gnomad": {"dbIdentifier": "12-11885974-C-T", "alleleFrequency": 1e-5},
+                                    }
+                                },
+                                "clingenAlleleId": "CA12345",
+                                "preMapped": {"id": "ga4gh:VA.pre"},
+                                "postMapped": {"id": "ga4gh:VA.post"},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "urn": "tmp:00000099-a-1#2",
+                                "targetHgvs": "p.Ser2=",
+                                "referenceHgvs": "NP_001978.1:p.Ser2=",
+                                "assayLevel": "protein",
+                                "mapped": {"protein": {"hgvs": "NP_001978.1:p.Ser2="}},
+                                "alleles": {},
+                                "annotations": {},
+                            }
+                        ),
+                    ]
                 )
                 return _FakeResp(text=nd + "\n")
             if url.endswith("/clinical-controls"):
@@ -640,10 +667,32 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
     assert [d["urn"] for d in del_res["deleted"]] == ["tmp:00000099-a-1", "tmp:00000099-a"]
 
     ann = fetch_mavedb_annotations("tmp:00000099-a-1", layout.root / "mavedb" / "annotations", api_key="secret-test-key", session=fake)  # type: ignore[arg-type]
-    assert ann["n_mapped_variants"] == 1
+    assert ann["n_mapped_variants"] == 2
     parsed = parse_variant_details_ndjson(Path(ann["variant_details_ndjson"]).read_text(encoding="utf-8"))
     assert parsed.iloc[0]["clingen_allele_id"] == "CA12345"
     assert parsed.iloc[0]["post_mapped_vrs_id"] == "ga4gh:VA.post"
+    assert parsed.iloc[0]["mavedb_grch38_snv_ids"] == "12-11885974-C-T"
+    assert parsed.iloc[0]["mavedb_hgvs_c_snvs"] == "c.1105C>T"
+    assert mavehgvs_pro_to_short("p.Glu3_Thr4delinsAla") == "E3_T4delinsA"
+
+    # Cross-check local annotated table vs MaveDB reverse-translated mappings
+    ann_df = clean_df.copy()
+    ann_df["grch38_snv_ids"] = ["", "12-11885974-C-T", "", "", ""]
+    ann_df["hgvs_c_snvs"] = ["", "c.1105C>T", "", "", ""]
+    ann_df["clinvar_class"] = ["", "P/LP", "", "", ""]
+    ann_df["clinvar_stars"] = [np.nan, 2, np.nan, np.nan, np.nan]
+    ann_df["gnomad_af"] = [0.0, 1e-5, 0.0, 0.0, 0.0]
+    ann_df["gnomad_variant_id"] = ["", "12-11885974-C-T", "", "", ""]
+    ann_df.to_csv(layout.data_processed / "variant_scores_annotated.tsv", sep="\t", index=False)
+
+    cmp_res = compare_local_vs_mavedb_mappings(layout, layout.root / "mavedb" / "annotations")
+    assert cmp_res["verdict"] == "PASS"
+    assert cmp_res["genomic_grch38_snv"]["n_both_snv_exact_match"] == 1
+    assert cmp_res["genomic_grch38_snv"]["snv_exact_agreement_rate"] == 1.0
+    assert cmp_res["cdna_snv"]["n_both_exact_match"] == 1
+    assert cmp_res["clinvar_missense"]["n_both"] == 1
+    assert cmp_res["gnomad_missense"]["n_vid_exact_match"] == 1
+    assert Path(cmp_res["discrepancies_tsv"]).exists()
 
 
 def test_apply_position_offset_with_min_pos() -> None:

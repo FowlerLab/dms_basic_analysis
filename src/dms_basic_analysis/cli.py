@@ -11,6 +11,7 @@ from dms_basic_analysis import __version__
 from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
 from dms_basic_analysis.mavedb import (
     DEFAULT_MAVEDB_API,
+    compare_local_vs_mavedb_mappings,
     delete_mavedb_draft,
     export_mavedb_bundle,
     fetch_mavedb_annotations,
@@ -328,14 +329,16 @@ def mavedb_delete(
 @click.argument("project_dir")
 @click.option("--urn", default="", help="Score set URN (defaults to upload_receipt.json in <project_dir>/mavedb/).")
 @click.option("--api-key", default="", help="MaveDB API key (optional for public score sets; defaults to MAVEDB_API_KEY).")
+@click.option("--no-compare", is_flag=True, help="Skip automatic comparison against local MANE/ClinVar/gnomAD mappings.")
 @click.option("--base-url", default=DEFAULT_MAVEDB_API, show_default=True, help="MaveDB API base URL.")
 def mavedb_fetch_annotations(
     project_dir: str,
     urn: str,
     api_key: str,
+    no_compare: bool,
     base_url: str,
 ) -> None:
-    """Download MaveDB /variant-details (VRS + annotations), /clinical-controls, and /gnomad-variants."""
+    """Download MaveDB /variant-details (VRS + annotations) and cross-check against local mappings."""
     _cfg, layout = _load_project(project_dir)
     mave_dir = layout.root / "mavedb"
     ss_urn = urn.strip()
@@ -344,13 +347,33 @@ def mavedb_fetch_annotations(
         if receipt_p.exists():
             ss_urn = str(json.loads(receipt_p.read_text(encoding="utf-8")).get("score_set_urn") or "")
     if not ss_urn:
-        raise click.ClickException("Specify `--urn urn:mavedb:...` or run `dms-analysis mavedb upload` first.")
+        raise click.ClickException("Specify `--urn tmp:...` / `--urn urn:mavedb:...` or run `dms-analysis mavedb upload` first.")
     res = fetch_mavedb_annotations(
         ss_urn,
         mave_dir / "annotations",
         api_key=api_key or None,
         base_url=base_url,
     )
+    if not no_compare and (layout.data_processed / "variant_scores_annotated.tsv").exists():
+        res["mapping_comparison"] = compare_local_vs_mavedb_mappings(layout, mave_dir / "annotations")
+    click.echo(json.dumps(res, indent=2))
+
+
+@mavedb.command("compare")
+@click.argument("project_dir")
+@click.option(
+    "--annotations-dir",
+    default="",
+    help="Directory containing MaveDB variant_details.ndjson (defaults to <project_dir>/mavedb/annotations/).",
+)
+def mavedb_compare(project_dir: str, annotations_dir: str) -> None:
+    """Pressure-test local MANE GRCh38 SNV, ClinVar, and gnomAD mappings against MaveDB annotations."""
+    _cfg, layout = _load_project(project_dir)
+    ann_dir = Path(annotations_dir) if annotations_dir else (layout.root / "mavedb" / "annotations")
+    try:
+        res = compare_local_vs_mavedb_mappings(layout, ann_dir)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(res, indent=2))
 
 
