@@ -534,9 +534,10 @@ def upload_mavedb_draft(
                 m_st = str(up_obj.get("mappingState") or "").lower()
                 if p_st in {"failed", "error"}:
                     break
-                if p_st in {"success", "succeeded", "completed"} and m_st in {
+                if p_st in {"success", "succeeded", "complete", "completed"} and m_st in {
                     "success",
                     "succeeded",
+                    "complete",
                     "completed",
                     "failed",
                     "error",

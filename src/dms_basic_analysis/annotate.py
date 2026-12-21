@@ -274,19 +274,21 @@ def fetch_uniprot_and_domains(
     acc = up_data.get("primaryAccession", uniprot_id)
     seq = (up_data.get("sequence") or {}).get("value", "")
 
-    # Extract Ensembl IDs from UniProt cross-references
+    # Extract Ensembl IDs from UniProt cross-references (preferring canonical isoform `-1` / MANE Select)
     ensg, enst = "", ""
+    ensembl_candidates: list[tuple[int, str, str]] = []
     pdbs: list[dict[str, Any]] = []
     for xref in up_data.get("uniProtKBCrossReferences", []):
         db = xref.get("database")
-        if db == "Ensembl" and not enst:
-            tid = xref.get("id", "")
+        if db == "Ensembl":
+            tid = str(xref.get("id") or "").split(".")[0]
             props = {p.get("key"): p.get("value") for p in xref.get("properties", [])}
-            gid = props.get("GeneId", "")
+            gid = str(props.get("GeneId") or "").split(".")[0]
+            iso = str(xref.get("isoformId") or "")
+            # Priority: 0 = canonical isoform (-1 or no isoformId), 1 = other isoform
+            prio = 0 if (not iso or iso.endswith("-1")) else 1
             if tid:
-                enst = tid.split(".")[0]
-            if gid:
-                ensg = gid.split(".")[0]
+                ensembl_candidates.append((prio, tid, gid))
         elif db == "PDB":
             props = {p.get("key"): p.get("value") for p in xref.get("properties", [])}
             pdbs.append(
@@ -297,6 +299,9 @@ def fetch_uniprot_and_domains(
                     "chains": props.get("Chains", ""),
                 }
             )
+    if ensembl_candidates:
+        ensembl_candidates.sort(key=lambda x: x[0])
+        _, enst, ensg = ensembl_candidates[0]
 
     # Extract UniProt features (domains, DNA binding, motifs, active/binding sites)
     up_domains: list[dict[str, Any]] = []
@@ -1165,57 +1170,81 @@ def fetch_mane_snv_map(
         meta = json.loads(meta_json.read_text(encoding="utf-8"))
         return meta, pd.read_csv(cache_tsv, sep="\t")
 
-    tid = (ensembl_transcript_id or "").split(".")[0].strip()
-    if not tid:
+    def _try_transcript(cand_tid: str) -> tuple[dict[str, Any], pd.DataFrame]:
+        tx_data = _get_json(
+            f"https://rest.ensembl.org/lookup/id/{cand_tid}",
+            params={"expand": 1, "content-type": "application/json"},
+        )
+        seq_data = _get_json(
+            f"https://rest.ensembl.org/sequence/id/{cand_tid}",
+            params={"type": "cds", "content-type": "application/json"},
+        )
+        cds_seq = str(seq_data.get("seq") or "")
+        transl = tx_data.get("Translation") or {}
+        exons = tx_data.get("Exon") or []
+        chrom = str(tx_data.get("seq_region_name") or "")
+        strand = int(tx_data.get("strand") or 1)
+        t_start = int(transl.get("start") or 0)
+        t_end = int(transl.get("end") or 0)
+        df_out = enumerate_cds_snv_coordinates(
+            cds_seq,
+            exons,
+            translation_start=t_start,
+            translation_end=t_end,
+            chrom=chrom,
+            strand=strand,
+            canonical_seq=canonical_seq,
+        )
+        m_out = {
+            "ensembl_transcript_id": cand_tid,
+            "assembly": "GRCh38",
+            "chrom": chrom,
+            "strand": strand,
+            "translation_start": t_start,
+            "translation_end": t_end,
+            "n_exons": len(exons),
+            "cds_length_nt": len(cds_seq),
+            "n_variants_snv_accessible": int(len(df_out)),
+        }
+        return m_out, df_out
+
+    tried: set[str] = set()
+    meta: dict[str, Any] = {}
+    snv_df = pd.DataFrame(columns=cols)
+
+    init_tid = (ensembl_transcript_id or "").split(".")[0].strip()
+    if init_tid:
+        tried.add(init_tid)
+        meta, snv_df = _try_transcript(init_tid)
+
+    # Fallback: if no initial transcript or its CDS did not match canonical_seq (e.g. UniProt listed a short isoform),
+    # query Ensembl gene symbol and prioritize Ensembl canonical / MANE Select coding transcripts.
+    if snv_df.empty and gene:
         sym_data = _get_json(
             f"https://rest.ensembl.org/lookup/symbol/homo_sapiens/{gene}",
             params={"expand": 1, "content-type": "application/json"},
         )
-        for tr in sym_data.get("Transcript") or []:
-            if tr.get("is_canonical") == 1:
-                tid = str(tr.get("id") or "")
+        transcripts = [
+            tr
+            for tr in (sym_data.get("Transcript") or [])
+            if tr.get("biotype") == "protein_coding" and tr.get("id")
+        ]
+        transcripts.sort(key=lambda tr: (0 if tr.get("is_canonical") == 1 else 1, -int(tr.get("length") or 0)))
+        for tr in transcripts:
+            cand_tid = str(tr["id"]).split(".")[0]
+            if cand_tid in tried:
+                continue
+            tried.add(cand_tid)
+            try:
+                m_cand, df_cand = _try_transcript(cand_tid)
+            except Exception:
+                continue
+            if not df_cand.empty:
+                meta, snv_df = m_cand, df_cand
                 break
-        if not tid and sym_data.get("Transcript"):
-            tid = str(sym_data["Transcript"][0].get("id") or "")
-    if not tid:
+
+    if not meta:
         return {}, pd.DataFrame(columns=cols)
-
-    tx_data = _get_json(
-        f"https://rest.ensembl.org/lookup/id/{tid}",
-        params={"expand": 1, "content-type": "application/json"},
-    )
-    seq_data = _get_json(
-        f"https://rest.ensembl.org/sequence/id/{tid}",
-        params={"type": "cds", "content-type": "application/json"},
-    )
-    cds_seq = str(seq_data.get("seq") or "")
-    transl = tx_data.get("Translation") or {}
-    exons = tx_data.get("Exon") or []
-    chrom = str(tx_data.get("seq_region_name") or "")
-    strand = int(tx_data.get("strand") or 1)
-    t_start = int(transl.get("start") or 0)
-    t_end = int(transl.get("end") or 0)
-
-    snv_df = enumerate_cds_snv_coordinates(
-        cds_seq,
-        exons,
-        translation_start=t_start,
-        translation_end=t_end,
-        chrom=chrom,
-        strand=strand,
-        canonical_seq=canonical_seq,
-    )
-    meta = {
-        "ensembl_transcript_id": tid,
-        "assembly": "GRCh38",
-        "chrom": chrom,
-        "strand": strand,
-        "translation_start": t_start,
-        "translation_end": t_end,
-        "n_exons": len(exons),
-        "cds_length_nt": len(cds_seq),
-        "n_variants_snv_accessible": int(len(snv_df)),
-    }
     meta_json.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     snv_df.to_csv(cache_tsv, sep="\t", index=False)
     return meta, snv_df
