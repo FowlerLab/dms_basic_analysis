@@ -133,7 +133,7 @@ def generate_report(
         "",
         "---",
         "",
-        "## 1. Executive Summary",
+        "## 1. Summary",
         "",
     ]
 
@@ -144,6 +144,8 @@ def generate_report(
     sa_cut = cv.get("max_spliceai_cutoff", 0.20)
     md.extend(
         [
+            f"**Table 1. Summary of {gene} variant effect map metrics and external benchmarks.**",
+            "",
             "| Metric | Value |",
             "| :--- | :--- |",
             f"| Scored variants (post-filter) | **{filter_audit['n_output_variants']:,}** ({n_mis:,} missense, {n_syn:,} synonymous, {n_del:,} 3-nt del, {n_non:,} nonsense) |",
@@ -159,8 +161,8 @@ def generate_report(
         ]
     )
 
-    # ---------------- Section 2: Protein Background, Domain Cartoon & Interactive 3D Structure ----------------
-    md.extend(["## 2. Protein Background & Assay", ""])
+    # ---------------- Section 2: Biological Context, Domain Architecture & Assay Design ----------------
+    md.extend(["## 2. Biological Context & Assay Design", ""])
     if narrative.get("protein_background"):
         md.append(str(narrative["protein_background"]).strip())
         md.append("")
@@ -176,7 +178,7 @@ def generate_report(
     md.append("")
 
     if narrative.get("assay_interpretation"):
-        md.append("### Assay Design & What It Resolves")
+        md.append("### Assay Design & Mechanistic Readout")
         md.append("")
         md.append(str(narrative["assay_interpretation"]).strip())
         md.append("")
@@ -188,44 +190,35 @@ def generate_report(
         )
         md.append("")
 
-    domains = up.get("domains") or []
-    if domains:
-        md.extend(
-            [
-                "**Annotated protein domains:**",
-                "",
-                "| Domain | Residues | Source |",
-                "| :--- | :--- | :--- |",
-            ]
-        )
-        for d in domains:
-            md.append(f"| {d['name']} | {d['start']}–{d['end']} | {d.get('source', 'Annotated')} |")
-        md.append("")
-
     # ---------------- Section 3: Data Quantity, Quality & Per-Replicate Summary Table ----------------
     md.extend(["## 3. Data Quantity, Quality & Filtering", ""])
     excl_reps = filter_audit.get("excluded_replicates") or []
-    if excl_reps:
-        md.append(
-            f"**Filtering decision:** Replicate(s) `{excl_reps}` were excluded prior to final score aggregation."
-        )
-        for item in filter_audit.get("auto_flagged_replicates") or []:
-            md.append(f"- *Auto-flagged:* {item['reason']}")
-        md.append("")
-    else:
-        md.append(
-            f"All {len(filter_audit.get('kept_replicates') or [])} biological replicates passed correlation QC and were retained."
-        )
-        md.append("")
-
     if narrative.get("data_quality_notes"):
         md.append(str(narrative["data_quality_notes"]).strip())
+        md.append("")
+    else:
+        if excl_reps:
+            reasons = "; ".join(item["reason"] for item in (filter_audit.get("auto_flagged_replicates") or []))
+            reason_clause = f" ({reasons})" if reasons else ""
+            md.append(
+                f"Prior to final variant aggregation, replicate(s) `{excl_reps}` were excluded based on replicate correlation and barcode-support quality control{reason_clause}. "
+                f"Final clean scores were recomputed strictly from the retained replicates `{filter_audit.get('kept_replicates')}`, yielding **{filter_audit['n_output_variants']:,}** scored variants "
+                f"({cov_pct:.1f}% theoretical missense coverage) with mean pairwise Pearson *r* = **{_fmt_num(filter_audit.get('kept_pairwise_pearson_mean'))}** "
+                f"and Spearman *ρ* = **{_fmt_num(filter_audit.get('kept_pairwise_spearman_mean'))}** (**Table 2**, **Figure 2**)."
+            )
+        else:
+            md.append(
+                f"All {len(filter_audit.get('kept_replicates') or [])} biological replicates passed correlation and barcode-support quality control and were retained, "
+                f"yielding **{filter_audit['n_output_variants']:,}** scored variants ({cov_pct:.1f}% theoretical missense coverage; **Table 2**, **Figure 2**)."
+            )
         md.append("")
 
     # Per-replicate table (1 row per replicate, with counts, barcodes, and vs-rep r/rho columns!)
     rep_rows = filter_audit.get("replicate_summary") or []
     avail_reps = filter_audit.get("available_replicates") or []
     if rep_rows:
+        md.append(f"**Table 2. Per-replicate sequencing depth, barcode support, and pairwise score correlations for {gene}.**")
+        md.append("")
         # Determine channels present
         all_chs: list[str] = []
         for rr in rep_rows:
@@ -269,19 +262,22 @@ def generate_report(
         [
             "## 4. Variant Effect Landscape, Structure–Function & Position Clustering",
             "",
-            "*Color convention (Fowler Lab standard): **Blue** = reduced score / loss-of-function (< WT 1.0); **White** = WT-like (1.0); **Red** = increased score / gain-of-signal (> WT 1.0).*",
-            "",
-            _md_img("02_heatmap_domains", f"Figure 3. {gene} domain-annotated substitution heatmap with secondary structure and positional mean score (Blue = reduced / LoF, Red = increased / GoF)."),
         ]
     )
     if narrative.get("structure_function_notes"):
         md.append(str(narrative["structure_function_notes"]).strip())
         md.append("")
+    md.append(
+        _md_img(
+            "02_heatmap_domains",
+            f"Figure 3. {gene} domain-annotated substitution heatmap with secondary structure and positional mean score (Fowler Lab color scale: blue = reduced / LoF, white = WT 1.0, rose/wine = increased / GoF; dots mark WT residues).",
+        )
+    )
 
     if st.get("domain_summary"):
         md.extend(
             [
-                "### Domain-Level Structural & Tolerance Summary",
+                f"**Table 3. Domain-level structural features and mutational tolerance across {gene}.**",
                 "",
                 "| Domain | Scored Positions | Median Pos. Score | Mean RSA | Mean pLDDT |",
                 "| :--- | :---: | :---: | :---: | :---: |",
@@ -294,7 +290,7 @@ def generate_report(
             )
         md.append("")
 
-    md.append(_md_img("06_structure_function", f"Figure 4. {gene} structure–function stratification (RSA, burial, pLDDT, domains) and shaded 3D ribbon projections colored by positional mean score (Blue = LoF, Red = GoF)."))
+    md.append(_md_img("06_structure_function", f"Figure 4. {gene} structure–function stratification (RSA, burial, pLDDT, domains) and shaded 3D ribbon projections colored by positional mean score (blue = LoF, rose/wine = GoF)."))
 
     if cluster_summary and cluster_summary.get("clusters"):
         k_cl = int(cluster_summary["optimal_k"])
@@ -302,12 +298,19 @@ def generate_report(
         sil_val = (cluster_summary.get("silhouette_by_k") or {}).get(str(k_cl))
         if sil_val is None:
             sil_val = (cluster_summary.get("silhouette_by_k") or {}).get(k_cl)
+        md.extend(["### Hierarchical Position Clustering", ""])
+        if narrative.get("clustering_notes"):
+            md.append(str(narrative["clustering_notes"]).strip())
+            md.append("")
+        else:
+            md.append(
+                f"Agglomerative hierarchical clustering (Ward's minimum-variance linkage on 20-amino-acid substitution profiles across positions with ≥{cfg.clustering.min_missense_per_position} missense variants) identified "
+                f"**k = {k_cl}** distinct positional archetypes (silhouette = {_fmt_num(sil_val)}; **Table 4**, **Figure 5**). Each cluster is assigned a distinct categorical color shown on the top annotation bar, mapped onto individual 3D protein ribbons below, and available as a clickable layer in the [interactive 3D viewer](#interactive-3d-viewer)."
+            )
+            md.append("")
         md.extend(
             [
-                "### Hierarchical Position Clustering (Ward Linkage)",
-                "",
-                f"Agglomerative **hierarchical clustering** (using Ward's minimum-variance linkage on 20-amino-acid substitution profiles across positions with ≥{cfg.clustering.min_missense_per_position} missense variants) identified "
-                f"**k = {k_cl}** distinct positional archetypes (silhouette = {_fmt_num(sil_val)}). Each cluster is assigned a unique color shown in the top annotation bar and mapped individually onto 3D protein ribbons below (and interactively in the [3D viewer](#interactive-3d-viewer) in Section 2).",
+                f"**Table 4. Positional substitution-profile archetypes identified by Ward hierarchical clustering (k = {k_cl}, silhouette = {_fmt_num(sil_val)}).**",
                 "",
                 "| Cluster | Color | Archetype Interpretation | Positions | Mean Score | Hydrophobic | Polar/Charged | Proline | % Buried | Mean pLDDT | Mean AM | Representative Sites |",
                 "| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
@@ -324,21 +327,13 @@ def generate_report(
                 f"{_fmt_num(c.get('mean_alphamissense'))} | `{', '.join(c.get('example_positions') or [])}` |"
             )
         md.append("")
-        if narrative.get("clustering_notes"):
-            md.append(str(narrative["clustering_notes"]).strip())
-            md.append("")
-        md.append(_md_img("07_position_clustering", f"Figure 5. {gene} hierarchical position clustering (Ward linkage) with unique-color cluster bar on top, cluster mean profiles, sequence map, and {k_cl} individual per-cluster 3D ribbon structures."))
+        md.append(_md_img("07_position_clustering", f"Figure 5. {gene} hierarchical position clustering (Ward linkage) with distinct categorical cluster colors on the top annotation bar, cluster mean substitution profiles, linear sequence map, and {k_cl} individual per-cluster 3D ribbon structures."))
 
     # ---------------- Section 5: Human & Clinical Variants (ClinVar >=1* + Full Inventory + SpliceAI<=0.2 + gnomAD) ----------------
-    md.extend(["## 5. Human & Clinical Variants (ClinVar & gnomAD)", ""])
-    if narrative.get("clinical_variants_notes"):
-        md.append(str(narrative["clinical_variants_notes"]).strip())
-        md.append("")
-
     min_st = int(cv.get("min_stars", 1))
     c2 = cv.get("counts_ge_2star") or {}
     dir_note = (
-        "elevated-signal / gain-of-signal tail (`> syn 97.5%`)"
+        "elevated-signal tail (`> syn 97.5%`)"
         if cv.get("effect_direction") == "high"
         else "low-abundance tail (`< syn 2.5%`)"
     )
@@ -346,32 +341,53 @@ def generate_report(
     n_excl_sa = int(cv.get("n_excluded_spliceai") or 0)
     excl_sa_list = cv.get("excluded_spliceai_variants") or []
     sa_excl_note = (
-        f"**{n_excl_sa}** scored ≥{min_st}★ missense variant(s) excluded for predicted splicing (`SpliceAI DS_max > {sa_cut:.2f}`): "
-        + ", ".join(f"`{x['variant']}` ({x.get('clinvar_sig_exact', x['clinvar_class'])}, {x['clinvar_stars']}★, DS={x['spliceai_ds_max']})" for x in excl_sa_list[:10])
+        f"{n_excl_sa} scored ≥{min_st}★ missense variant(s) were excluded for predicted splicing (`SpliceAI DS_max > {sa_cut:.2f}`: "
+        + ", ".join(f"`{x['variant']}` [{x.get('clinvar_sig_exact', x['clinvar_class'])}, {x['clinvar_stars']}★, DS={x['spliceai_ds_max']}]" for x in excl_sa_list[:10])
+        + ")"
         if n_excl_sa > 0
-        else f"0 scored ≥{min_st}★ missense variants exceeded `SpliceAI DS_max > {sa_cut:.2f}`."
+        else f"no scored ≥{min_st}★ missense variants exceeded `SpliceAI DS_max > {sa_cut:.2f}`"
     )
 
-    # ClinVar gene-wide missense inventory & filtering funnel table
     inv = cv.get("gene_inventory") or {}
     inv_rows = inv.get("rows") or []
     inv_tot = inv.get("totals") or {}
+
     md.extend(
         [
-            f"### ClinVar Missense Inventory & Filtering Pipeline (Primary Filter: ≥{min_st}★, SpliceAI ≤ {sa_cut:.2f})",
+            "## 5. Human & Clinical Variants",
             "",
-            "**Clinical variant filtering steps applied:**",
-            "1. **Consequence filter (strictly missense):** Retain only canonical single-amino-acid missense substitutions matching the canonical UniProt sequence; exclude frameshifts, nonsense, in-frame indels, synonymous, and intronic/UTR records.",
-            f"2. **Review-status filter (≥{min_st}★):** Retain variants with at least {min_st} gold star (assertion criteria provided), excluding 0★ records without criteria ({inv_tot.get('excluded_below_min_stars', 0)} excluded gene-wide).",
-            f"3. **Splicing filter (`SpliceAI DS_max ≤ {sa_cut:.2f}`):** Exclude predicted splice-altering missense variants ([Jaganathan et al., 2019](https://pubmed.ncbi.nlm.nih.gov/30661751/)), because transgenic cDNA assays do not measure pre-mRNA splicing ({inv_tot.get('excluded_spliceai_gt_cutoff', 0)} excluded gene-wide among ≥{min_st}★; {sa_excl_note}).",
-            "4. **Assay overlap:** Intersect passing ClinVar missense variants with quality-filtered variants scored in this DMS dataset.",
+            f"### Clinical Variants in {clinvar_link} (≥{min_st}★ Missense, SpliceAI ≤ {sa_cut:.2f})",
             "",
         ]
     )
+    if narrative.get("clinical_variants_notes"):
+        md.append(str(narrative["clinical_variants_notes"]).strip())
+        md.append("")
+    else:
+        md.append(
+            f"To benchmark clinical performance without confounding non-missense or splicing mechanisms, ClinVar records for {gene} were filtered sequentially to retain "
+            f"(i) canonical single-amino-acid missense substitutions matching the UniProt reference sequence ({inv_tot.get('total_clinvar_missense', 0):,} records gene-wide), "
+            f"(ii) variants with at least {min_st}★ review status ({inv_tot.get('ge_min_stars', 0):,} retained; {inv_tot.get('excluded_below_min_stars', 0):,} 0★ records excluded), "
+            f"(iii) variants with predicted splicing score `SpliceAI DS_max ≤ {sa_cut:.2f}` ([Jaganathan et al., 2019](https://pubmed.ncbi.nlm.nih.gov/30661751/)), because transgenic cDNA assays do not measure pre-mRNA splicing ({inv_tot.get('pass_spliceai', 0):,} retained; {inv_tot.get('excluded_spliceai_gt_cutoff', 0):,} excluded gene-wide, among which {sa_excl_note}), "
+            f"and (iv) variants overlapping our quality-filtered DMS dataset ({inv_tot.get('scored_in_assay', 0):,} scored; **Table 5**)."
+        )
+        md.append("")
+        md.append(
+            f"Among scored, SpliceAI-filtered ≥{min_st}★ missense variants—comprising **{cv.get('n_plp', 0)}** P/LP (median {_fmt_num(cv.get('plp_median'))}), "
+            f"**{cv.get('n_blb', 0)}** B/LB (median {_fmt_num(cv.get('blb_median'))}), **{cv.get('n_vus', 0)}** VUS (median {_fmt_num(cv.get('vus_median'))}; "
+            f"{_fmt_num(100*(vus_abn_val or 0), 1, '%') if vus_abn_val is not None else '—'} scoring in the {dir_note}), and **{cv.get('n_conflicting', 0)}** Conflicting—"
+            f"P/LP and B/LB controls separate with AUROC = **{_fmt_num(cv.get('auroc_plp_vs_blb'))}** (AUROC vs. synonymous = {_fmt_num(cv.get('auroc_plp_vs_syn'))}, "
+            f"Mann–Whitney *p* = {_fmt_p(cv.get('mwu_p_plp_vs_blb'))}, sensitivity = {_fmt_num(100*(cv.get('sensitivity_at_syn_cutoff') or 0), 1, '%') if cv.get('sensitivity_at_syn_cutoff') is not None else '—'}, "
+            f"specificity = {_fmt_num(100*(cv.get('specificity_at_syn_cutoff') or 0), 1, '%') if cv.get('specificity_at_syn_cutoff') is not None else '—'}, "
+            f"OddsPath = {_fmt_num(cv.get('oddspath_pathogenic'), 2)}; [Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/); **Figure 6**, **Table 6**). "
+            f"Within the higher-confidence ≥2★ subset ({c2.get('P/LP', 0)} P/LP, {c2.get('B/LB', 0)} B/LB, {c2.get('VUS', 0)} VUS), separation remains consistent (AUROC = {_fmt_num(cv.get('ge_2star_auroc_plp_vs_blb'))}, Mann–Whitney *p* = {_fmt_p(cv.get('ge_2star_mwu_p'))})."
+        )
+        md.append("")
+
     if inv_rows:
         md.extend(
             [
-                f"**Gene-wide {gene} ClinVar missense summary (before and after filtering):**",
+                f"**Table 5. Gene-wide {gene} ClinVar missense variant inventory across sequential filtering steps.**",
                 "",
                 f"| ClinVar Category | All ClinVar (Missense) | ≥{min_st}★ Review Status | Passing SpliceAI ≤ {sa_cut:.2f} | Scored in Assay |",
                 "| :--- | :---: | :---: | :---: | :---: |",
@@ -390,25 +406,11 @@ def generate_report(
             )
         md.append("")
 
-    md.extend(
-        [
-            f"- **≥{min_st}★ scored & SpliceAI-filtered missense variants:** **{cv.get('n_plp', 0)}** P/LP (median {_fmt_num(cv.get('plp_median'))}), "
-            f"**{cv.get('n_blb', 0)}** B/LB (median {_fmt_num(cv.get('blb_median'))}), "
-            f"**{cv.get('n_vus', 0)}** VUS (median {_fmt_num(cv.get('vus_median'))}; "
-            f"{_fmt_num(100*(vus_abn_val or 0), 1, '%') if vus_abn_val is not None else '—'} score in the {dir_note}), "
-            f"and **{cv.get('n_conflicting', 0)}** Conflicting.",
-            f"- **Separation & evidence strength ({cv.get('effect_direction', 'low')} direction):** AUROC (P/LP vs B/LB) = **{_fmt_num(cv.get('auroc_plp_vs_blb'))}** "
-            f"(P/LP vs synonymous = {_fmt_num(cv.get('auroc_plp_vs_syn'))}), "
-            f"Mann-Whitney *p* = {_fmt_p(cv.get('mwu_p_plp_vs_blb'))}, "
-            f"sensitivity = {_fmt_num(100*(cv.get('sensitivity_at_syn_cutoff') or 0), 1, '%') if cv.get('sensitivity_at_syn_cutoff') is not None else '—'}, "
-            f"specificity = {_fmt_num(100*(cv.get('specificity_at_syn_cutoff') or 0), 1, '%') if cv.get('specificity_at_syn_cutoff') is not None else '—'}, "
-            f"OddsPath (Pathogenic) = {_fmt_num(cv.get('oddspath_pathogenic'), 2)} ([Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/)).",
-            f"- *High-confidence ≥2★ subset (SpliceAI ≤ {sa_cut:.2f}):* {c2.get('P/LP', 0)} P/LP (med {_fmt_num(cv.get('ge_2star_plp_median'))}), "
-            f"{c2.get('B/LB', 0)} B/LB (med {_fmt_num(cv.get('ge_2star_blb_median'))}), "
-            f"{c2.get('VUS', 0)} VUS (≥2★ AUROC = {_fmt_num(cv.get('ge_2star_auroc_plp_vs_blb'))}, MWU *p* = {_fmt_p(cv.get('ge_2star_mwu_p'))}).",
-            "",
-            _md_img("03_class_clinvar_histogram", f"Figure 6. {gene} separate per-class assay score histograms with SpliceAI-filtered ClinVar ≥{min_st}★ missense P/LP (rose `#CA7682` / `#E6B1B8` dashed lines) and B/LB (steel blue `#1D7AAB` / `#63A1C4` dashed lines) overlaid on the missense distribution."),
-        ]
+    md.append(
+        _md_img(
+            "03_class_clinvar_histogram",
+            f"Figure 6. {gene} assay score distributions by variant class with SpliceAI-filtered ClinVar ≥{min_st}★ missense P/LP (muted rose / blush pink dashed lines) and B/LB (steel blue / sky blue dashed lines) overlaid on the missense distribution.",
+        )
     )
 
     # Table of scored ClinVar >=min_stars P/LP and B/LB missense variants (SpliceAI-filtered) with clickable ClinVar IDs!
@@ -422,7 +424,7 @@ def generate_report(
     if not cv_ctrl.empty:
         md.extend(
             [
-                f"**Scored ClinVar ≥{min_st}★ missense controls (SpliceAI ≤ {sa_cut:.2f}; showing all P/LP and up to 15 B/LB):**",
+                f"**Table 6. Scored ClinVar ≥{min_st}★ missense controls passing SpliceAI ≤ {sa_cut:.2f} (all P/LP and up to 15 B/LB shown).**",
                 "",
                 "| Variant | ClinVar Classification | Stars | ClinVar Record | Domain | Score | Assay Call | SpliceAI DS_max | AlphaMissense | REVEL | gnomAD AF |",
                 "| :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -446,22 +448,24 @@ def generate_report(
 
     # gnomAD subsection
     c_gn = gn.get("constraint") or {}
-    md.extend(
-        [
-            f"### Population Variation ({gnomad_link})",
-            "",
-            f"- **Gene constraint:** pLI = **{_fmt_num(c_gn.get('pLI'), 3)}**, LOEUF = **{_fmt_num(c_gn.get('oe_lof_upper'), 3)}**, "
-            f"missense Z = **{_fmt_num(c_gn.get('mis_z'), 2)}** (o/e mis = {_fmt_num(c_gn.get('oe_mis'), 3)}).",
-            f"- **Population overlap:** **{gn.get('n_observed_in_gnomad', 0):,}** / {gn.get('n_missense_scored', 0):,} scored missense variants "
-            f"({_fmt_num(100*(gn.get('frac_observed_in_gnomad') or 0), 1, '%')}) appear in gnomAD v4 "
-            f"(observed median = {_fmt_num(gn.get('observed_median_score'))} vs absent median = {_fmt_num(gn.get('absent_median_score'))}; "
-            f"MWU *p* = {_fmt_p(gn.get('mwu_p_observed_vs_absent'))}; score vs log10(AF) *ρ* = {_fmt_num(gn.get('spearman_score_vs_log10_af'))}).",
-            "",
-        ]
-    )
+    md.extend([f"### Population Variation in {gnomad_link}", ""])
+    if narrative.get("gnomad_notes"):
+        md.append(str(narrative["gnomad_notes"]).strip())
+        md.append("")
+    else:
+        md.append(
+            f"In population sequencing data ({gnomad_link}), {gene} exhibits gene-level constraint metrics of pLI = **{_fmt_num(c_gn.get('pLI'), 3)}**, "
+            f"LOEUF = **{_fmt_num(c_gn.get('oe_lof_upper'), 3)}**, and missense Z = **{_fmt_num(c_gn.get('mis_z'), 2)}** (observed/expected missense ratio = {_fmt_num(c_gn.get('oe_mis'), 3)}). "
+            f"Of {gn.get('n_missense_scored', 0):,} scored missense variants, **{gn.get('n_observed_in_gnomad', 0):,}** ({_fmt_num(100*(gn.get('frac_observed_in_gnomad') or 0), 1, '%')}) are present in gnomAD v4, "
+            f"with observed variants clustering closer to wild type (median {_fmt_num(gn.get('observed_median_score'))}) than absent variants (median {_fmt_num(gn.get('absent_median_score'))}; "
+            f"Mann–Whitney *p* = {_fmt_p(gn.get('mwu_p_observed_vs_absent'))}; score vs. log10 allele frequency Spearman *ρ* = {_fmt_num(gn.get('spearman_score_vs_log10_af'))}; **Table 7**, **Figure 7**)."
+        )
+        md.append("")
     if gn.get("tier_summary"):
         md.extend(
             [
+                f"**Table 7. {gene} missense variant scores stratified by gnomAD v4 allele-frequency tier.**",
+                "",
                 "| gnomAD v4 AF Tier | Scored Missense | Median Score | % Low Score |",
                 "| :--- | :---: | :---: | :---: |",
             ]
@@ -479,7 +483,24 @@ def generate_report(
     rev_q = rev_s.get("quadrants") or {}
     md.extend(
         [
-            "## 6. Variant Effect Predictors ([AlphaMissense](https://pubmed.ncbi.nlm.nih.gov/37733863/) & [REVEL](https://pubmed.ncbi.nlm.nih.gov/27666373/))",
+            "## 6. Comparison with Variant Effect Predictors",
+            "",
+        ]
+    )
+    if narrative.get("vep_notes"):
+        md.append(str(narrative["vep_notes"]).strip())
+        md.append("")
+    else:
+        md.append(
+            f"To assess concordance with computational pathogenicity models and identify functional sites outside the dynamic range of this assay, we compared clean {gene} scores against "
+            f"[AlphaMissense](https://pubmed.ncbi.nlm.nih.gov/37733863/) (n = {am_s.get('n', 0):,}; Spearman *ρ* = **{_fmt_num(am_s.get('spearman_rho'))}**, Pearson *r* = {_fmt_num(am_s.get('pearson_r'))}) "
+            f"and [REVEL](https://pubmed.ncbi.nlm.nih.gov/27666373/) (n = {rev_s.get('n', 0):,} SNV-accessible variants; Spearman *ρ* = **{_fmt_num(rev_s.get('spearman_rho'))}**, Pearson *r* = {_fmt_num(rev_s.get('pearson_r'))}; "
+            f"direct AlphaMissense vs. REVEL Spearman *ρ* = **{_fmt_num(vep.get('alphamissense_vs_revel_spearman'))}**; **Table 8**, **Figure 8**)."
+        )
+        md.append("")
+    md.extend(
+        [
+            f"**Table 8. Correlation and quadrant concordance between {gene} assay scores and computational variant effect predictors (AlphaMissense vs. REVEL Spearman *ρ* = {_fmt_num(vep.get('alphamissense_vs_revel_spearman'))}, n = {vep.get('n_both_am_and_revel', 0):,}).**",
             "",
             "| Predictor | Scored Missense Matched | Spearman *ρ* | Pearson *r* | Concordant LoF (Low Score + High VEP) | High VEP + Non-Low Score | Concordant Benign | Low Score + Low VEP |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -490,25 +511,19 @@ def generate_report(
             f"{rev_q.get('concordant_lof_destabilizing', 0):,} | {rev_q.get('discordant_pred_pathogenic_wt_abundance', 0):,} | "
             f"{rev_q.get('concordant_benign', 0):,} | {rev_q.get('discordant_low_abundance_pred_benign', 0):,} |",
             "",
-            f"*Direct AlphaMissense vs. REVEL correlation on overlapping SNV-accessible variants (n={vep.get('n_both_am_and_revel', 0):,}):* "
-            f"Spearman *ρ* = **{_fmt_num(vep.get('alphamissense_vs_revel_spearman'))}**.",
-            "",
         ]
     )
-    if narrative.get("vep_notes"):
-        md.append(str(narrative["vep_notes"]).strip())
-        md.append("")
     md.append(_md_img("05_vep_predictors", f"Figure 8. {gene} scores versus AlphaMissense and REVEL, and linear positional comparison across domains."))
 
-    # ---------------- Section 7 & 8: Caveats, Next Steps & Key References ----------------
-    md.extend(["## 7. Caveats & Recommended Next Steps", ""])
+    # ---------------- Section 7 & 8: Discussion (Limitations & Next Steps) & References ----------------
+    md.extend(["## 7. Discussion: Limitations & Next Steps", ""])
     if narrative.get("caveats_and_next_steps"):
         md.append(str(narrative["caveats_and_next_steps"]).strip())
         md.append("")
 
     refs = narrative.get("references") or []
     if refs:
-        md.extend(["## 8. Key Literature References", ""])
+        md.extend(["## 8. References", ""])
         for idx, ref in enumerate(refs, start=1):
             md.append(f"{idx}. {ref}")
         md.append("")
@@ -884,8 +899,17 @@ def _md_to_simple_html(
             _close_lists()
             alt, src = m_img.group(1), m_img.group(2)
             uri = img_map.get(src, src)
-            out.append(f'<figure><img src="{uri}" alt="{html.escape(alt)}"/></figure>')
-            i += 1
+            # Attach following italic caption line directly into <figcaption> for clean manuscript styling
+            cap_html = ""
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and lines[j].strip().startswith("*Figure ") and lines[j].strip().endswith("*"):
+                cap_html = f"<figcaption>{_inline(lines[j].strip()[1:-1])}</figcaption>"
+                i = j + 1
+            else:
+                i += 1
+            out.append(f'<figure><img src="{uri}" alt="{html.escape(alt)}"/>{cap_html}</figure>')
             continue
 
         if ln.startswith("|") and ln.endswith("|"):
@@ -959,28 +983,33 @@ def _render_html_report(
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>{html.escape(title)}</title>
   <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; background: #f8fafc; margin: 0; padding: 28px; line-height: 1.55; }}
-    .container {{ max-width: 1180px; margin: 0 auto; background: #ffffff; padding: 36px 44px; border-radius: 12px; box-shadow: 0 2px 14px rgba(15,23,42,0.06); }}
-    h1 {{ font-size: 1.85rem; margin-top: 0; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; }}
-    h2 {{ font-size: 1.32rem; margin-top: 2rem; color: #1e293b; border-bottom: 1px solid #e2e8f0; padding-bottom: 5px; }}
-    h3 {{ font-size: 1.05rem; margin-top: 1.4rem; color: #334155; }}
-    code {{ background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }}
-    table {{ border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 0.86rem; }}
+    body {{ font-family: "Iowan Old Style", "Palatino Linotype", Georgia, Cambria, serif; color: #1e293b; background: #f8fafc; margin: 0; padding: 32px 24px; line-height: 1.72; font-size: 16px; }}
+    .container {{ max-width: 1080px; margin: 0 auto; background: #ffffff; padding: 48px 58px; border-radius: 10px; box-shadow: 0 2px 16px rgba(15,23,42,0.06); }}
+    h1, h2, h3, table, figcaption, .viewer-card, .vbtn, .ctrl-label {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, sans-serif; }}
+    h1 {{ font-size: 1.85rem; line-height: 1.25; margin-top: 0; margin-bottom: 10px; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; letter-spacing: -0.01em; }}
+    h2 {{ font-size: 1.28rem; margin-top: 2.4rem; margin-bottom: 0.75rem; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; }}
+    h3 {{ font-size: 1.04rem; margin-top: 1.6rem; margin-bottom: 0.55rem; color: #176082; }}
+    p {{ margin: 0.85em 0; text-align: left; }}
+    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 0.84em; color: #0f172a; }}
+    table {{ border-collapse: collapse; width: 100%; margin: 12px 0 22px 0; font-size: 0.84rem; line-height: 1.45; }}
     th, td {{ border: 1px solid #e2e8f0; padding: 6px 9px; text-align: left; }}
-    th {{ background: #f1f5f9; font-weight: 600; }}
-    tr:nth-child(even) td {{ background: #f8fafc; }}
-    figure {{ margin: 18px 0 8px 0; text-align: center; }}
+    th {{ background: #f4f9fc; font-weight: 600; color: #0f172a; }}
+    tr:nth-child(even) td {{ background: #fafcfd; }}
+    figure {{ margin: 24px 0 22px 0; text-align: center; }}
     figure img {{ max-width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 6px; }}
-    a {{ color: #1d4ed8; text-decoration: none; }}
-    a:hover {{ text-decoration: underline; }}
-    .viewer-card {{ margin: 20px 0 24px 0; padding: 16px 20px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }}
-    .viewer-card h3 {{ margin-top: 0; margin-bottom: 10px; }}
+    figcaption {{ margin-top: 9px; font-size: 0.85rem; line-height: 1.5; color: #475569; text-align: left; padding: 0 6px; }}
+    a {{ color: #1D7AAB; text-decoration: none; }}
+    a:hover {{ text-decoration: underline; color: #176082; }}
+    ol, ul {{ margin: 0.75em 0; padding-left: 1.5em; }}
+    li {{ margin: 0.35em 0; }}
+    .viewer-card {{ margin: 22px 0 26px 0; padding: 18px 22px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }}
+    .viewer-card h3 {{ margin-top: 0; margin-bottom: 10px; color: #0f172a; }}
     .viewer-controls {{ display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }}
     .ctrl-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
     .ctrl-label {{ font-size: 0.82rem; font-weight: 600; color: #475569; min-width: 82px; }}
     .vbtn {{ background: #ffffff; border: 1px solid #cbd5e1; color: #1e293b; border-radius: 6px; padding: 4px 10px; font-size: 0.8rem; cursor: pointer; transition: all 0.12s; }}
-    .vbtn:hover {{ background: #eff6ff; border-color: #3b82f6; }}
-    .vbtn.active {{ background: #1d4ed8; color: #ffffff; border-color: #1d4ed8; font-weight: 600; }}
+    .vbtn:hover {{ background: #edf6fa; border-color: #63A1C4; }}
+    .vbtn.active {{ background: #1D7AAB; color: #ffffff; border-color: #1D7AAB; font-weight: 600; }}
     .viewer-legend {{ margin-top: 10px; font-size: 0.84rem; color: #334155; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
     .swatch {{ display: inline-block; width: 11px; height: 11px; border-radius: 3px; vertical-align: middle; margin-right: 3px; }}
     @media print {{ body {{ background: white; padding: 0; }} .container {{ box-shadow: none; padding: 10px; }} }}
