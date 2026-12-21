@@ -36,11 +36,13 @@ uv run dms-analysis init ~/projects/ETV6/20261218_basal \
 uv run dms-analysis fetch ~/projects/ETV6/20261218_basal
 MPLCONFIGDIR=/tmp/mpl_cache uv run dms-analysis run ~/projects/ETV6/20261218_basal
 
-# Optional: export MaveDB bundle, upload a private draft, or fetch mapped variant details
+# Optional: export MaveDB bundle, upload/replace/delete a private draft, or fetch mapped variant details
 uv run dms-analysis mavedb export ~/projects/ETV6/20261218_basal
 export MAVEDB_API_KEY="<your-mavedb-api-key>"
 uv run dms-analysis mavedb upload ~/projects/ETV6/20261218_basal
+uv run dms-analysis mavedb upload ~/projects/ETV6/20261218_basal --score-set-urn tmp:...  # replace private draft in place
 uv run dms-analysis mavedb fetch-annotations ~/projects/ETV6/20261218_basal
+uv run dms-analysis mavedb delete --project-dir ~/projects/ETV6/20261218_basal --delete-experiment
 ```
 
 ## Documentation

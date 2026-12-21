@@ -339,6 +339,25 @@ def resolve_default_license_id(
     raise RuntimeError("No active licenses returned by MaveDB /licenses/active.")
 
 
+def _assert_private_draft(obj: dict[str, Any], *, urn: str, resource: str = "score set") -> None:
+    """Refuse mutating or deleting any published MaveDB record."""
+    pub_date = obj.get("publishedDate")
+    if pub_date:
+        raise RuntimeError(
+            f"Refusing to modify/delete published MaveDB {resource} {urn} (publishedDate={pub_date}). "
+            "Published records are immutable; supersede instead."
+        )
+    if resource == "score set":
+        if obj.get("private") is False:
+            raise RuntimeError(
+                f"Refusing to modify/delete public MaveDB score set {urn} (private=False)."
+            )
+    elif not str(urn).startswith("tmp:"):
+        raise RuntimeError(
+            f"Refusing to delete non-temporary MaveDB {resource} {urn} (only `tmp:` drafts may be deleted)."
+        )
+
+
 def upload_mavedb_draft(
     cfg: AnalysisConfig,
     layout: ProjectLayout,
@@ -346,6 +365,7 @@ def upload_mavedb_draft(
     api_key: str | None = None,
     base_url: str = DEFAULT_MAVEDB_API,
     experiment_urn: str = "",
+    score_set_urn: str = "",
     license_id: int | None = None,
     orcid_ids: list[str] | None = None,
     include_counts: bool = True,
@@ -353,8 +373,9 @@ def upload_mavedb_draft(
     out_dir: Path | None = None,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
-    """Create a PRIVATE DRAFT Experiment + Score Set on MaveDB and upload scores/counts CSVs.
+    """Create or replace a PRIVATE DRAFT Score Set on MaveDB and upload scores/counts CSVs.
 
+    Pass `score_set_urn` to replace an existing private draft (`tmp:...`) in place via PUT + re-upload.
     Never calls `/publish` — the scientist reviews the private draft on mavedb.org before publishing.
     """
     key = (api_key or os.environ.get("MAVEDB_API_KEY") or "").strip()
@@ -380,21 +401,44 @@ def upload_mavedb_draft(
     mave_dir = Path(bundle["mavedb_dir"])
     payloads = json.loads(Path(bundle["deposition_payload"]).read_text(encoding="utf-8"))
 
-    # 1. Create Experiment (unless attaching to an existing experiment URN)
-    exp_urn = experiment_urn.strip()
-    if not exp_urn:
-        r_exp = sess.post(f"{api}/experiments/", json=payloads["experiment"], headers=headers, timeout=60)
-        r_exp.raise_for_status()
-        exp_urn = str(r_exp.json()["urn"])
+    target_ss_urn = score_set_urn.strip()
+    replaced_existing = False
 
-    # 2. Create PRIVATE draft Score Set
-    ss_payload = dict(payloads["score_set"])
-    ss_payload["experimentUrn"] = exp_urn
-    ss_payload["licenseId"] = lic_id
-    r_ss = sess.post(f"{api}/score-sets/", json=ss_payload, headers=headers, timeout=60)
-    r_ss.raise_for_status()
-    ss_obj = r_ss.json()
-    ss_urn = str(ss_obj["urn"])
+    if target_ss_urn:
+        # Verify existing score set is a private draft before updating in place
+        r_chk = sess.get(f"{api}/score-sets/{target_ss_urn}", headers=headers, timeout=45)
+        r_chk.raise_for_status()
+        existing = r_chk.json()
+        _assert_private_draft(existing, urn=target_ss_urn, resource="score set")
+        exp_urn = str(
+            experiment_urn.strip()
+            or (existing.get("experiment") or {}).get("urn")
+            or existing.get("experimentUrn")
+            or ""
+        )
+        ss_update = dict(payloads["score_set"])
+        ss_update.pop("experimentUrn", None)
+        ss_update["licenseId"] = lic_id
+        r_put = sess.put(f"{api}/score-sets/{target_ss_urn}", json=ss_update, headers=headers, timeout=60)
+        r_put.raise_for_status()
+        ss_urn = target_ss_urn
+        replaced_existing = True
+    else:
+        # 1. Create Experiment (unless attaching to an existing experiment URN)
+        exp_urn = experiment_urn.strip()
+        if not exp_urn:
+            r_exp = sess.post(f"{api}/experiments/", json=payloads["experiment"], headers=headers, timeout=60)
+            r_exp.raise_for_status()
+            exp_urn = str(r_exp.json()["urn"])
+
+        # 2. Create PRIVATE draft Score Set
+        ss_payload = dict(payloads["score_set"])
+        ss_payload["experimentUrn"] = exp_urn
+        ss_payload["licenseId"] = lic_id
+        r_ss = sess.post(f"{api}/score-sets/", json=ss_payload, headers=headers, timeout=60)
+        r_ss.raise_for_status()
+        ss_obj = r_ss.json()
+        ss_urn = str(ss_obj["urn"])
 
     # 3. Upload scores.csv (and optional counts.csv + metadata JSONs)
     files: list[tuple[str, tuple[str, bytes, str]]] = [
@@ -450,6 +494,7 @@ def upload_mavedb_draft(
         "score_set_urn": ss_urn,
         "web_url": f"{DEFAULT_MAVEDB_WEB}/score-sets/{ss_urn}",
         "private": bool(up_obj.get("private", True)),
+        "replaced_existing": replaced_existing,
         "processingState": up_obj.get("processingState"),
         "mappingState": up_obj.get("mappingState"),
         "processingErrors": up_obj.get("processingErrors"),
@@ -460,6 +505,75 @@ def upload_mavedb_draft(
     receipt_path = mave_dir / "upload_receipt.json"
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     return receipt
+
+
+def delete_mavedb_draft(
+    urn: str,
+    *,
+    resource: str = "score-set",
+    delete_experiment: bool = False,
+    api_key: str | None = None,
+    base_url: str = DEFAULT_MAVEDB_API,
+    session: requests.Session | None = None,
+) -> dict[str, Any]:
+    """Delete a PRIVATE DRAFT score set (and optionally its parent draft experiment) on MaveDB.
+
+    Strictly verifies `private == True` and `publishedDate is None` before sending DELETE.
+    """
+    key = (api_key or os.environ.get("MAVEDB_API_KEY") or "").strip()
+    if not key:
+        raise RuntimeError(
+            "Missing MaveDB API key. Set `export MAVEDB_API_KEY=...` (or pass `--api-key`)."
+        )
+    target_urn = urn.strip()
+    if not target_urn:
+        raise ValueError("A score set or experiment URN is required.")
+
+    sess = session or requests.Session()
+    headers = _mavedb_headers(key)
+    api = base_url.rstrip("/")
+    res_norm = resource.strip().lower().replace("_", "-")
+    deleted: list[dict[str, Any]] = []
+
+    if res_norm == "score-set":
+        r_chk = sess.get(f"{api}/score-sets/{target_urn}", headers=headers, timeout=45)
+        r_chk.raise_for_status()
+        obj = r_chk.json()
+        _assert_private_draft(obj, urn=target_urn, resource="score set")
+        parent_exp_urn = str(
+            (obj.get("experiment") or {}).get("urn") or obj.get("experimentUrn") or ""
+        )
+
+        r_del = sess.delete(f"{api}/score-sets/{target_urn}", headers=headers, timeout=60)
+        r_del.raise_for_status()
+        deleted.append({"resource": "score-set", "urn": target_urn, "status_code": getattr(r_del, "status_code", 200)})
+
+        if delete_experiment and parent_exp_urn:
+            r_echk = sess.get(f"{api}/experiments/{parent_exp_urn}", headers=headers, timeout=45)
+            r_echk.raise_for_status()
+            eobj = r_echk.json()
+            _assert_private_draft(eobj, urn=parent_exp_urn, resource="experiment")
+            r_edel = sess.delete(f"{api}/experiments/{parent_exp_urn}", headers=headers, timeout=60)
+            r_edel.raise_for_status()
+            deleted.append(
+                {
+                    "resource": "experiment",
+                    "urn": parent_exp_urn,
+                    "status_code": getattr(r_edel, "status_code", 200),
+                }
+            )
+    elif res_norm == "experiment":
+        r_echk = sess.get(f"{api}/experiments/{target_urn}", headers=headers, timeout=45)
+        r_echk.raise_for_status()
+        eobj = r_echk.json()
+        _assert_private_draft(eobj, urn=target_urn, resource="experiment")
+        r_edel = sess.delete(f"{api}/experiments/{target_urn}", headers=headers, timeout=60)
+        r_edel.raise_for_status()
+        deleted.append({"resource": "experiment", "urn": target_urn, "status_code": getattr(r_edel, "status_code", 200)})
+    else:
+        raise ValueError(f"Unknown resource '{resource}'. Use 'score-set' or 'experiment'.")
+
+    return {"deleted": deleted}
 
 
 def parse_variant_details_ndjson(ndjson_text: str) -> pd.DataFrame:

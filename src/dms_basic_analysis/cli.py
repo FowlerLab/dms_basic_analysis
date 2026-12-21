@@ -11,6 +11,7 @@ from dms_basic_analysis import __version__
 from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
 from dms_basic_analysis.mavedb import (
     DEFAULT_MAVEDB_API,
+    delete_mavedb_draft,
     export_mavedb_bundle,
     fetch_mavedb_annotations,
     upload_mavedb_draft,
@@ -226,6 +227,11 @@ def mavedb_export(
 @click.argument("project_dir")
 @click.option("--api-key", default="", help="MaveDB API key (defaults to MAVEDB_API_KEY env var).")
 @click.option("--experiment-urn", default="", help="Attach to an existing MaveDB experiment URN.")
+@click.option(
+    "--score-set-urn",
+    default="",
+    help="Replace an existing PRIVATE draft score set (tmp:...) in place via PUT + re-upload.",
+)
 @click.option("--license-id", type=int, default=None, help="MaveDB licenseId (auto-resolves CC0/CC-BY if omitted).")
 @click.option("--orcid", "orcids", multiple=True, help="Contributor ORCID iD (repeatable).")
 @click.option("--no-counts", is_flag=True, help="Upload scores.csv only (skip counts.csv).")
@@ -235,13 +241,14 @@ def mavedb_upload(
     project_dir: str,
     api_key: str,
     experiment_urn: str,
+    score_set_urn: str,
     license_id: int | None,
     orcids: tuple[str, ...],
     no_counts: bool,
     poll_seconds: int,
     base_url: str,
 ) -> None:
-    """Deposit a PRIVATE DRAFT Experiment + Score Set to MaveDB (never publishes automatically)."""
+    """Deposit or replace a PRIVATE DRAFT Score Set on MaveDB (never publishes automatically)."""
     cfg, layout = _load_project(project_dir)
     try:
         receipt = upload_mavedb_draft(
@@ -250,6 +257,7 @@ def mavedb_upload(
             api_key=api_key or None,
             base_url=base_url,
             experiment_urn=experiment_urn,
+            score_set_urn=score_set_urn,
             license_id=license_id,
             orcid_ids=list(orcids) if orcids else None,
             include_counts=not no_counts,
@@ -258,6 +266,62 @@ def mavedb_upload(
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(receipt, indent=2))
+
+
+@mavedb.command("delete")
+@click.argument("urn", required=False, default="")
+@click.option(
+    "--project-dir",
+    default="",
+    help="Optional project dir to read score_set_urn from <project_dir>/mavedb/upload_receipt.json.",
+)
+@click.option(
+    "--resource",
+    type=click.Choice(["score-set", "experiment"], case_sensitive=False),
+    default="score-set",
+    show_default=True,
+    help="MaveDB resource type to delete (strictly private drafts only).",
+)
+@click.option(
+    "--delete-experiment",
+    is_flag=True,
+    help="When deleting a draft score set, also delete its parent draft experiment.",
+)
+@click.option("--api-key", default="", help="MaveDB API key (defaults to MAVEDB_API_KEY env var).")
+@click.option("--base-url", default=DEFAULT_MAVEDB_API, show_default=True, help="MaveDB API base URL.")
+def mavedb_delete(
+    urn: str,
+    project_dir: str,
+    resource: str,
+    delete_experiment: bool,
+    api_key: str,
+    base_url: str,
+) -> None:
+    """Delete a PRIVATE DRAFT score set or experiment on MaveDB (refuses published records)."""
+    target_urn = urn.strip()
+    receipt_p: Path | None = None
+    if project_dir:
+        _cfg, layout = _load_project(project_dir)
+        receipt_p = layout.root / "mavedb" / "upload_receipt.json"
+        if not target_urn and receipt_p.exists():
+            rec = json.loads(receipt_p.read_text(encoding="utf-8"))
+            key = "experiment_urn" if resource.lower() == "experiment" else "score_set_urn"
+            target_urn = str(rec.get(key) or "")
+    if not target_urn:
+        raise click.ClickException("Specify a private draft URN (tmp:...) or pass `--project-dir`.")
+    try:
+        res = delete_mavedb_draft(
+            target_urn,
+            resource=resource,
+            delete_experiment=delete_experiment,
+            api_key=api_key or None,
+            base_url=base_url,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    if receipt_p and receipt_p.exists():
+        receipt_p.unlink()
+    click.echo(json.dumps(res, indent=2))
 
 
 @mavedb.command("fetch-annotations")

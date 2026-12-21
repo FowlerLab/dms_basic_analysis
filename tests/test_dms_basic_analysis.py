@@ -24,6 +24,7 @@ from dms_basic_analysis.annotate import (
 from dms_basic_analysis.clustering import AA_ORDER, cluster_positions
 from dms_basic_analysis.config import AnalysisConfig, ClusteringConfig, FilterConfig, ProjectLayout
 from dms_basic_analysis.mavedb import (
+    delete_mavedb_draft,
     export_mavedb_bundle,
     fetch_mavedb_annotations,
     parse_variant_details_ndjson,
@@ -45,7 +46,7 @@ from dms_basic_analysis.plotting import (
     plot_structure_function,
     plot_vep_predictors,
 )
-from dms_basic_analysis.qc_filter import filter_and_reaggregate
+from dms_basic_analysis.qc_filter import apply_position_offset, filter_and_reaggregate
 from dms_basic_analysis.report import generate_report
 from dms_basic_analysis.structure import analyze_structure_file, write_score_projected_structures
 
@@ -527,6 +528,7 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
     class _FakeSession:
         def __init__(self) -> None:
             self.calls: list[tuple[str, str, dict]] = []
+            self.published_urns = {"urn:mavedb:00000001-a-1"}
 
         def get(self, url: str, headers: dict | None = None, timeout: int = 30) -> _FakeResp:
             self.calls.append(("GET", url, headers or {}))
@@ -535,7 +537,7 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
             if url.endswith("/variant-details"):
                 nd = json.dumps(
                     {
-                        "urn": "urn:mavedb:00000099-a-1#1",
+                        "urn": "tmp:00000099-a-1#1",
                         "targetHgvs": "p.Arg369Trp",
                         "referenceHgvs": "NP_001978.1:p.Arg369Trp",
                         "assayLevel": "protein",
@@ -550,30 +552,154 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
                 return _FakeResp({"controls": []})
             if url.endswith("/gnomad-variants"):
                 return _FakeResp({"variants": []})
-            return _FakeResp({"urn": "urn:mavedb:00000099-a-1", "private": True, "processingState": "completed", "mappingState": "completed"})
+            if url.endswith("/urn:mavedb:00000001-a-1"):
+                return _FakeResp(
+                    {
+                        "urn": "urn:mavedb:00000001-a-1",
+                        "private": False,
+                        "publishedDate": "2026-01-01T00:00:00Z",
+                    }
+                )
+            if "/experiments/" in url:
+                return _FakeResp({"urn": "tmp:00000099-a", "publishedDate": None})
+            return _FakeResp(
+                {
+                    "urn": "tmp:00000099-a-1",
+                    "private": True,
+                    "publishedDate": None,
+                    "experiment": {"urn": "tmp:00000099-a"},
+                    "processingState": "completed",
+                    "mappingState": "completed",
+                }
+            )
 
         def post(self, url: str, json: object = None, files: object = None, headers: dict | None = None, timeout: int = 60) -> _FakeResp:
             self.calls.append(("POST", url, headers or {}))
             assert "/publish" not in url  # Strict invariant: never auto-publish
             if url.endswith("/experiments/"):
-                return _FakeResp({"urn": "urn:mavedb:00000099-a"})
+                return _FakeResp({"urn": "tmp:00000099-a"})
             if url.endswith("/score-sets/"):
-                return _FakeResp({"urn": "urn:mavedb:00000099-a-1", "private": True})
+                return _FakeResp({"urn": "tmp:00000099-a-1", "private": True})
             if url.endswith("/variants/data"):
-                return _FakeResp({"urn": "urn:mavedb:00000099-a-1", "private": True, "processingState": "completed", "mappingState": "completed"})
+                return _FakeResp({"urn": "tmp:00000099-a-1", "private": True, "processingState": "completed", "mappingState": "completed"})
+            return _FakeResp({})
+
+        def put(self, url: str, json: object = None, headers: dict | None = None, timeout: int = 60) -> _FakeResp:
+            self.calls.append(("PUT", url, headers or {}))
+            assert "experimentUrn" not in (json or {})  # ScoreSetUpdate omits experimentUrn
+            return _FakeResp({"urn": "tmp:00000099-a-1", "private": True})
+
+        def delete(self, url: str, headers: dict | None = None, timeout: int = 60) -> _FakeResp:
+            self.calls.append(("DELETE", url, headers or {}))
             return _FakeResp({})
 
     fake = _FakeSession()
     receipt = upload_mavedb_draft(cfg, layout, api_key="secret-test-key", poll_seconds=0, session=fake)  # type: ignore[arg-type]
-    assert receipt["score_set_urn"] == "urn:mavedb:00000099-a-1"
+    assert receipt["score_set_urn"] == "tmp:00000099-a-1"
     assert receipt["private"] is True
+    assert receipt["replaced_existing"] is False
     assert any(h.get("X-API-key") == "secret-test-key" for _, _, h in fake.calls)
     # Verify API key is NEVER written to receipt on disk
     receipt_disk = (layout.root / "mavedb" / "upload_receipt.json").read_text(encoding="utf-8")
     assert "secret-test-key" not in receipt_disk
 
-    ann = fetch_mavedb_annotations("urn:mavedb:00000099-a-1", layout.root / "mavedb" / "annotations", api_key="secret-test-key", session=fake)  # type: ignore[arg-type]
+    # Replace existing private draft in place
+    rep = upload_mavedb_draft(
+        cfg,
+        layout,
+        api_key="secret-test-key",
+        score_set_urn="tmp:00000099-a-1",
+        poll_seconds=0,
+        session=fake,  # type: ignore[arg-type]
+    )
+    assert rep["replaced_existing"] is True
+    assert any(m == "PUT" and u.endswith("/score-sets/tmp:00000099-a-1") for m, u, _ in fake.calls)
+
+    # Refuse replacing or deleting a published score set
+    import pytest
+
+    with pytest.raises(RuntimeError, match="published"):
+        upload_mavedb_draft(
+            cfg,
+            layout,
+            api_key="secret-test-key",
+            score_set_urn="urn:mavedb:00000001-a-1",
+            poll_seconds=0,
+            session=fake,  # type: ignore[arg-type]
+        )
+    with pytest.raises(RuntimeError, match="published"):
+        delete_mavedb_draft("urn:mavedb:00000001-a-1", api_key="secret-test-key", session=fake)  # type: ignore[arg-type]
+
+    # Delete private draft score set + parent draft experiment
+    del_res = delete_mavedb_draft(
+        "tmp:00000099-a-1",
+        delete_experiment=True,
+        api_key="secret-test-key",
+        session=fake,  # type: ignore[arg-type]
+    )
+    assert [d["urn"] for d in del_res["deleted"]] == ["tmp:00000099-a-1", "tmp:00000099-a"]
+
+    ann = fetch_mavedb_annotations("tmp:00000099-a-1", layout.root / "mavedb" / "annotations", api_key="secret-test-key", session=fake)  # type: ignore[arg-type]
     assert ann["n_mapped_variants"] == 1
     parsed = parse_variant_details_ndjson(Path(ann["variant_details_ndjson"]).read_text(encoding="utf-8"))
     assert parsed.iloc[0]["clingen_allele_id"] == "CA12345"
     assert parsed.iloc[0]["post_mapped_vrs_id"] == "ga4gh:VA.post"
+
+
+def test_apply_position_offset_with_min_pos() -> None:
+    """Verify construct-to-canonical +offset shifts post-deletion sites while preserving WT, standards, and pre-deletion sites."""
+    df = pd.DataFrame(
+        [
+            {"variant": "WT", "hgvs_p": "WT", "variant_category": "WT", "wt_aa": "", "mut_aa": "", "position": np.nan},
+            {"variant": "D1469V_std", "hgvs_p": "", "variant_category": "standard", "wt_aa": "", "mut_aa": "", "position": np.nan},
+            {"variant": "Q2fs", "hgvs_p": "p.Gln2fs", "variant_category": "frameshift", "wt_aa": "Q", "mut_aa": "fs", "position": 2},
+            {"variant": "S1052A", "hgvs_p": "p.Ser1052Ala", "variant_category": "missense", "wt_aa": "S", "mut_aa": "A", "position": 1052},
+            {"variant": "P1053del", "hgvs_p": "p.Pro1053del", "variant_category": "3nt deletion", "wt_aa": "P", "mut_aa": "-", "position": 1053},
+            {"variant": "H1054*", "hgvs_p": "p.His1054Ter", "variant_category": "nonsense", "wt_aa": "H", "mut_aa": "*", "position": 1054},
+        ]
+    )
+    shifted = apply_position_offset(df, 681, min_pos=986)
+    assert list(shifted["variant"]) == ["WT", "D1469V_std", "Q2fs", "S1733A", "P1734del", "H1735*"]
+    assert list(shifted["hgvs_p"]) == ["WT", "", "p.Gln2fs", "p.Ser1733Ala", "p.Pro1734del", "p.His1735Ter"]
+    assert int(shifted.loc[3, "position"]) == 1733
+    assert int(shifted.loc[3, "construct_position"]) == 1052
+    assert shifted.loc[3, "construct_variant"] == "S1052A"
+    assert int(shifted.loc[2, "position"]) == 2
+
+
+def test_tiled_region_plotting(tmp_path: Path) -> None:
+    """Verify domain architecture and heatmap render cleanly for a sub-region tile inside a large protein."""
+    domains = [
+        {"name": "A1", "start": 20, "end": 355},
+        {"name": "A3", "start": 1709, "end": 2038},
+        {"name": "C2", "start": 2192, "end": 2351},
+    ]
+    res_dom = plot_domain_architecture(
+        "F8",
+        2351,
+        domains,
+        construct_tag="BDD-F8 (F8-N6)",
+        assayed_range=(1733, 1752),
+        out_dir=tmp_path,
+    )
+    assert Path(res_dom["png"]).exists()
+
+    pos_rows = [
+        {
+            "position": p,
+            "wt_aa": "A",
+            "domain": "A3" if 1709 <= p <= 2038 else "Unannotated / Linker",
+            "n_missense": 5 if 1733 <= p <= 1752 else 0,
+            "mean_score": 0.9 if 1733 <= p <= 1752 else np.nan,
+            "secondary_structure": "sheet",
+        }
+        for p in range(1, 2352)
+    ]
+    pos_df = pd.DataFrame(pos_rows)
+    clean_rows = [
+        {"variant": f"A{p}V", "variant_category": "missense", "position": p, "wt_aa": "A", "mut_aa": "V", "score_clean": 0.85}
+        for p in range(1733, 1753)
+    ]
+    clean_df = pd.DataFrame(clean_rows)
+    res_hm = plot_domain_heatmap(clean_df, pos_df, domains, "F8", tmp_path, wt_center=1.0, low_cutoff=0.8)
+    assert Path(res_hm["png"]).exists()
