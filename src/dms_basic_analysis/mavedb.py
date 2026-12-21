@@ -593,24 +593,24 @@ def delete_mavedb_draft(
 
     if res_norm == "score-set":
         r_chk = sess.get(f"{api}/score-sets/{target_urn}", headers=headers, timeout=45)
-        r_chk.raise_for_status()
+        _raise_for_status_with_body(r_chk)
         obj = r_chk.json()
         _assert_private_draft(obj, urn=target_urn, resource="score set")
         parent_exp_urn = str(
             (obj.get("experiment") or {}).get("urn") or obj.get("experimentUrn") or ""
         )
 
-        r_del = sess.delete(f"{api}/score-sets/{target_urn}", headers=headers, timeout=60)
-        r_del.raise_for_status()
+        r_del = sess.delete(f"{api}/score-sets/{target_urn}", headers=headers, timeout=300)
+        _raise_for_status_with_body(r_del)
         deleted.append({"resource": "score-set", "urn": target_urn, "status_code": getattr(r_del, "status_code", 200)})
 
         if delete_experiment and parent_exp_urn:
             r_echk = sess.get(f"{api}/experiments/{parent_exp_urn}", headers=headers, timeout=45)
-            r_echk.raise_for_status()
+            _raise_for_status_with_body(r_echk)
             eobj = r_echk.json()
             _assert_private_draft(eobj, urn=parent_exp_urn, resource="experiment")
-            r_edel = sess.delete(f"{api}/experiments/{parent_exp_urn}", headers=headers, timeout=60)
-            r_edel.raise_for_status()
+            r_edel = sess.delete(f"{api}/experiments/{parent_exp_urn}", headers=headers, timeout=180)
+            _raise_for_status_with_body(r_edel)
             deleted.append(
                 {
                     "resource": "experiment",
@@ -620,11 +620,11 @@ def delete_mavedb_draft(
             )
     elif res_norm == "experiment":
         r_echk = sess.get(f"{api}/experiments/{target_urn}", headers=headers, timeout=45)
-        r_echk.raise_for_status()
+        _raise_for_status_with_body(r_echk)
         eobj = r_echk.json()
         _assert_private_draft(eobj, urn=target_urn, resource="experiment")
-        r_edel = sess.delete(f"{api}/experiments/{target_urn}", headers=headers, timeout=60)
-        r_edel.raise_for_status()
+        r_edel = sess.delete(f"{api}/experiments/{target_urn}", headers=headers, timeout=180)
+        _raise_for_status_with_body(r_edel)
         deleted.append({"resource": "experiment", "urn": target_urn, "status_code": getattr(r_edel, "status_code", 200)})
     else:
         raise ValueError(f"Unknown resource '{resource}'. Use 'score-set' or 'experiment'.")
