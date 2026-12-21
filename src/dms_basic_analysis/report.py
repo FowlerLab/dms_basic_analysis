@@ -80,6 +80,7 @@ def generate_report(
     cv = annotation_summary.get("clinvar") or {}
     gn = annotation_summary.get("gnomad") or {}
     vep = annotation_summary.get("vep") or {}
+    mane_chk = annotation_summary.get("mane_select_check") or {}
     narrative = _load_narrative(cfg.report.narrative_file)
 
     uniprot_id = str(up.get("uniprot_id") or "")
@@ -150,9 +151,48 @@ def generate_report(
         "",
     ]
 
+    # Prominent MANE Select canonical transcript sequence check banner when mismatches exist
+    mane_tx_lbl = mane_chk.get("ensembl_transcript_id") or up.get("ensembl_transcript_id") or ""
+    mane_rs_lbl = mane_chk.get("refseq_transcript_id") or up.get("refseq_transcript_id") or ""
+    mane_tx_str = f"`{mane_tx_lbl}`" + (f" / `{mane_rs_lbl}`" if mane_rs_lbl else "") if mane_tx_lbl else "canonical sequence"
+    if mane_chk.get("status") == "MISMATCH":
+        diff_list = ", ".join(f"`{lbl}`" for lbl in (mane_chk.get("mismatch_labels") or [])[:10])
+        sev = mane_chk.get("severity", "CONSTRUCT_MISMATCH")
+        rev_notes = []
+        for mm in (mane_chk.get("mismatches") or [])[:5]:
+            if mm.get("reversion_score_clean") is not None:
+                rev_notes.append(f"reversion `{mm['reversion_variant']}` clean score = {_fmt_num(mm['reversion_score_clean'])}")
+        rev_suffix = f" ({'; '.join(rev_notes)})" if rev_notes else ""
+        sev_hint = (
+            " This pattern indicates a systemic coordinate/isoform offset — check `protein.position_offset` and transcript choice."
+            if sev == "SYSTEMIC_SHIFT"
+            else " Variants at mismatched position(s) are excluded from canonical genomic/ClinVar/VEP coordinate joins; MaveDB deposition automatically reconciles `targetSequence` to the assayed construct WT."
+        )
+        md.append(
+            f"> **WARNING — Construct vs. MANE Select Sequence Mismatch ({mane_tx_str}):** "
+            f"The assayed library WT sequence differs from {mane_chk.get('reference_source', 'MANE Select').replace('_', ' ')} "
+            f"at **{mane_chk.get('n_mismatches', 0)} position(s)** ({diff_list or 'out-of-bounds'}; "
+            f"**{mane_chk.get('n_variants_affected', 0)}** scored variants affected{rev_suffix}).{sev_hint}"
+        )
+        md.append("")
+
     if narrative.get("executive_summary"):
         md.append(str(narrative["executive_summary"]).strip())
         md.append("")
+
+    if mane_chk.get("status") == "MISMATCH":
+        diff_short = ", ".join(f"`{x}`" for x in (mane_chk.get("mismatch_labels") or [])[:6])
+        mane_row_val = (
+            f"**MISMATCH** vs MANE Select {mane_tx_str}: {mane_chk.get('n_mismatches', 0)} pos ({diff_short}; "
+            f"{mane_chk.get('n_variants_affected', 0)} variants affected)"
+        )
+    elif mane_chk.get("status") == "PASS":
+        mane_row_val = (
+            f"**100% match** to MANE Select {mane_tx_str} "
+            f"({mane_chk.get('n_positions_matched', 0)}/{mane_chk.get('n_positions_checked', 0)} assayed positions)"
+        )
+    else:
+        mane_row_val = f"Reference: {mane_tx_str}"
 
     sa_cut = cv.get("max_spliceai_cutoff", 0.20)
     md.extend(
@@ -161,6 +201,7 @@ def generate_report(
             "",
             "| Metric | Value |",
             "| :--- | :--- |",
+            f"| MANE Select WT check | {mane_row_val} |",
             f"| Scored variants (post-filter) | **{filter_audit['n_output_variants']:,}** ({n_mis:,} missense, {n_syn:,} synonymous, {n_del:,} 3-nt del, {n_non:,} nonsense) |",
             f"| Missense coverage | {cov_display} |",
             f"| Replicates kept / excluded | Kept: `{filter_audit.get('kept_replicates')}` · Excluded: `{filter_audit.get('excluded_replicates') or 'none'}` |",
@@ -205,6 +246,43 @@ def generate_report(
 
     # ---------------- Section 3: Data Quantity, Quality & Per-Replicate Summary Table ----------------
     md.extend(["## 3. Data Quantity, Quality & Filtering", ""])
+    if mane_chk.get("status") == "MISMATCH":
+        md.append(
+            f"> **WARNING — Library WT vs. MANE Select ({mane_tx_str}):** "
+            f"{mane_chk.get('n_positions_matched', 0)}/{mane_chk.get('n_positions_checked', 0)} assayed positions match canonical MANE Select; "
+            f"**{mane_chk.get('n_mismatches', 0)} position(s)** differ ({', '.join(f'`{x}`' for x in (mane_chk.get('mismatch_labels') or [])[:10])}), "
+            f"affecting **{mane_chk.get('n_variants_affected', 0)}** variants. Verify whether this reflects a cloning/template mutation in the starting ORF."
+        )
+        md.append("")
+        if mane_chk.get("mismatches"):
+            md.extend(
+                [
+                    f"**Construct vs. MANE Select ({mane_tx_str}) WT sequence discrepancies.**",
+                    "",
+                    "| Position | MANE Select AA (Codon) | Library WT AA | Diff | Affected Variants | Reversion-to-WT Score | Synonymous Score |",
+                    "| :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+                ]
+            )
+            for mm in mane_chk["mismatches"][:20]:
+                cod = f" (`{mm['mane_codon']}`)" if mm.get("mane_codon") else ""
+                rev_s = (
+                    f"`{mm['reversion_variant']}` = {_fmt_num(mm.get('reversion_score_clean'))}"
+                    if mm.get("reversion_score_clean") is not None
+                    else "—"
+                )
+                md.append(
+                    f"| {mm['position']} | `{mm['mane_aa']}`{cod} | `{mm['library_wt_aa']}` | "
+                    f"**`{mm['label']}`** | {mm['n_variants_affected']} | {rev_s} | {_fmt_num(mm.get('synonymous_score_clean'))} |"
+                )
+            md.append("")
+    elif mane_chk.get("status") == "PASS":
+        md.append(
+            f"> **MANE Select Sequence Check (PASS):** Library WT amino acid sequence matches "
+            f"{mane_chk.get('reference_source', 'MANE Select').replace('_', ' ')} ({mane_tx_str}) "
+            f"across **100%** of assayed positions ({mane_chk.get('n_positions_matched', 0)}/{mane_chk.get('n_positions_checked', 0)})."
+        )
+        md.append("")
+
     excl_reps = filter_audit.get("excluded_replicates") or []
     if narrative.get("data_quality_notes"):
         md.append(str(narrative["data_quality_notes"]).strip())
@@ -971,6 +1049,11 @@ def _md_to_simple_html(
         elif ln.startswith("# "):
             _close_lists()
             out.append(f"<h1>{_inline(ln[2:])}</h1>")
+        elif ln.startswith("> "):
+            _close_lists()
+            body = ln[2:].strip()
+            cls = "callout-warn" if ("WARNING" in body or "MISMATCH" in body) else "callout-ok"
+            out.append(f'<div class="{cls}">{_inline(body)}</div>')
         elif ln == "---":
             _close_lists()
             out.append("<hr/>")
@@ -1045,6 +1128,8 @@ def _render_html_report(
     .vbtn.active {{ background: #1D7AAB; color: #ffffff; border-color: #1D7AAB; font-weight: 600; }}
     .viewer-legend {{ margin-top: 10px; font-size: 0.84rem; color: #334155; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
     .swatch {{ display: inline-block; width: 11px; height: 11px; border-radius: 3px; vertical-align: middle; margin-right: 3px; }}
+    .callout-warn {{ margin: 14px 0 18px 0; padding: 12px 16px; border-left: 4px solid #CA7682; background: #FDF5F6; border-radius: 0 6px 6px 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, sans-serif; font-size: 0.9rem; line-height: 1.55; color: #3A060D; }}
+    .callout-ok {{ margin: 12px 0 16px 0; padding: 10px 15px; border-left: 4px solid #1D7AAB; background: #F4F9FC; border-radius: 0 6px 6px 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, sans-serif; font-size: 0.88rem; line-height: 1.5; color: #176082; }}
     @media print {{ body {{ background: white; padding: 0; }} .container {{ box-shadow: none; padding: 10px; }} }}
   </style>
 </head>

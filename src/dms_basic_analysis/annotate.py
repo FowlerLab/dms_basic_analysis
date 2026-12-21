@@ -1154,13 +1154,157 @@ def enumerate_cds_snv_coordinates(
     return pd.DataFrame(rows, columns=cols)
 
 
+def _translate_cds_to_protein(cds_seq: str) -> str:
+    """Translate a coding DNA sequence (5'->3') into 1-letter amino acids (stripping terminal stop)."""
+    cds = (cds_seq or "").upper().replace("U", "T")
+    aa_chars: list[str] = []
+    for i in range(0, len(cds) - 2, 3):
+        aa = _CODON_TABLE.get(cds[i : i + 3], "X")
+        if aa == "*":
+            break
+        aa_chars.append(aa)
+    return "".join(aa_chars)
+
+
+def check_construct_vs_mane_select(
+    df: pd.DataFrame,
+    *,
+    mane_protein_seq: str = "",
+    canonical_seq: str = "",
+    genomic_meta: dict[str, Any] | None = None,
+    mane_cds_seq: str = "",
+) -> dict[str, Any]:
+    """Compare library observed WT amino acids at every assayed position against MANE Select.
+
+    Detects plasmid background polymorphisms (e.g., ETV6 D311E), systemic numbering/isoform
+    offsets, and out-of-bounds residue coordinates.
+    """
+    gm = genomic_meta or {}
+    ref_seq = (mane_protein_seq or canonical_seq or "").strip().upper()
+    ref_source = (
+        "MANE_Select"
+        if (mane_protein_seq and gm.get("is_mane_select"))
+        else ("Ensembl_canonical" if mane_protein_seq else "UniProt_canonical")
+    )
+    enst = str(gm.get("ensembl_transcript_id") or "")
+    refseq_tx = str(gm.get("refseq_transcript_id") or "")
+    cds = (mane_cds_seq or str(gm.get("mane_cds_seq") or "")).upper()
+
+    if not ref_seq or df.empty or "position" not in df.columns or "wt_aa" not in df.columns:
+        return {
+            "status": "SKIPPED",
+            "severity": "SKIPPED",
+            "reference_source": ref_source,
+            "ensembl_transcript_id": enst,
+            "refseq_transcript_id": refseq_tx,
+            "reference_length": len(ref_seq),
+            "uniprot_matches_mane": bool(mane_protein_seq and canonical_seq and mane_protein_seq == canonical_seq)
+            if (mane_protein_seq and canonical_seq)
+            else None,
+            "n_positions_checked": 0,
+            "n_positions_matched": 0,
+            "n_mismatches": 0,
+            "n_variants_affected": 0,
+            "n_out_of_bounds": 0,
+            "mismatch_labels": [],
+            "mismatches": [],
+            "out_of_bounds_positions": [],
+        }
+
+    score_col = "score_clean" if "score_clean" in df.columns else ("score" if "score" in df.columns else None)
+    single_cats = {"missense", "synonymous", "nonsense", "3nt deletion"}
+    if "variant_category" in df.columns:
+        sub = df[df["variant_category"].astype(str).isin(single_cats)].copy()
+    else:
+        sub = df.copy()
+    sub["_pos_num"] = pd.to_numeric(sub["position"], errors="coerce")
+    sub = sub.dropna(subset=["_pos_num", "wt_aa"]).copy()
+
+    n_checked = 0
+    n_matched = 0
+    n_var_affected = 0
+    mismatches: list[dict[str, Any]] = []
+    out_of_bounds: list[int] = []
+
+    for pos_val, grp in sub.groupby("_pos_num", sort=True):
+        pos = int(pos_val)
+        if pos < 1 or pos > len(ref_seq):
+            out_of_bounds.append(pos)
+            n_var_affected += int(len(grp))
+            continue
+        obs_series = grp["wt_aa"].astype(str).str.strip().str.upper()
+        obs_series = obs_series[obs_series.isin(AA1_TO_3.keys())]
+        if obs_series.empty:
+            continue
+        n_checked += 1
+        obs_wt = str(obs_series.mode().iloc[0])
+        mane_aa = ref_seq[pos - 1]
+        if obs_wt == mane_aa:
+            n_matched += 1
+        else:
+            n_aff = int(len(grp))
+            n_var_affected += n_aff
+            mane_codon = cds[(pos - 1) * 3 : pos * 3] if len(cds) >= pos * 3 else ""
+            rev_var = f"{obs_wt}{pos}{mane_aa}"
+            syn_var = f"{obs_wt}{pos}{obs_wt}"
+            rev_score: float | None = None
+            syn_score: float | None = None
+            if score_col and "variant" in grp.columns:
+                r_rows = grp.loc[grp["variant"].astype(str) == rev_var, score_col].dropna()
+                if len(r_rows):
+                    rev_score = round(float(r_rows.iloc[0]), 4)
+                s_rows = grp.loc[grp["variant"].astype(str) == syn_var, score_col].dropna()
+                if len(s_rows):
+                    syn_score = round(float(s_rows.iloc[0]), 4)
+            mismatches.append(
+                {
+                    "position": pos,
+                    "mane_aa": mane_aa,
+                    "mane_codon": mane_codon,
+                    "library_wt_aa": obs_wt,
+                    "label": f"{mane_aa}{pos}{obs_wt}",
+                    "n_variants_affected": n_aff,
+                    "reversion_variant": rev_var,
+                    "reversion_score_clean": rev_score,
+                    "synonymous_score_clean": syn_score,
+                }
+            )
+
+    if not mismatches and not out_of_bounds:
+        status, severity = "PASS", "PASS"
+    elif len(mismatches) >= 5 or len(out_of_bounds) > 0:
+        status, severity = "MISMATCH", "SYSTEMIC_SHIFT"
+    else:
+        status, severity = "MISMATCH", "CONSTRUCT_MISMATCH"
+
+    return {
+        "status": status,
+        "severity": severity,
+        "reference_source": ref_source,
+        "ensembl_transcript_id": enst,
+        "refseq_transcript_id": refseq_tx,
+        "reference_length": len(ref_seq),
+        "uniprot_matches_mane": bool(mane_protein_seq == canonical_seq)
+        if (mane_protein_seq and canonical_seq)
+        else None,
+        "n_positions_checked": n_checked,
+        "n_positions_matched": n_matched,
+        "n_mismatches": len(mismatches),
+        "n_variants_affected": n_var_affected,
+        "n_out_of_bounds": len(out_of_bounds),
+        "mismatch_labels": [m["label"] for m in mismatches],
+        "mismatches": mismatches,
+        "out_of_bounds_positions": out_of_bounds[:25],
+    }
+
+
 def fetch_mane_snv_map(
     gene: str,
     ensembl_transcript_id: str,
     canonical_seq: str,
     ref_dir: Path,
 ) -> tuple[dict[str, Any], pd.DataFrame]:
-    """Fetch Ensembl MANE/canonical transcript CDS + exons (GRCh38) and enumerate all 1-bp SNVs."""
+    """Fetch Ensembl MANE Select / canonical transcript CDS + exons (GRCh38) and enumerate all 1-bp SNVs."""
     cols = ["variant", "grch38_snv_ids", "hgvs_c_snvs", "n_snv_alleles", "snv_accessible"]
     ref_dir.mkdir(parents=True, exist_ok=True)
     cache_tsv = ref_dir / f"{gene}_mane_snv_map.tsv"
@@ -1168,24 +1312,39 @@ def fetch_mane_snv_map(
 
     if cache_tsv.exists() and meta_json.exists():
         meta = json.loads(meta_json.read_text(encoding="utf-8"))
-        return meta, pd.read_csv(cache_tsv, sep="\t")
+        # Backfill MANE metadata seamlessly if cache was created before mane_protein_seq was stored
+        if "mane_protein_seq" in meta and "refseq_transcript_id" in meta:
+            return meta, pd.read_csv(cache_tsv, sep="\t")
 
-    def _try_transcript(cand_tid: str) -> tuple[dict[str, Any], pd.DataFrame]:
+    def _try_transcript(
+        cand_tid: str,
+        *,
+        mane_refseq: str = "",
+        is_mane_select: bool = False,
+    ) -> tuple[dict[str, Any], pd.DataFrame]:
         tx_data = _get_json(
             f"https://rest.ensembl.org/lookup/id/{cand_tid}",
-            params={"expand": 1, "content-type": "application/json"},
+            params={"expand": 1, "mane": 1, "content-type": "application/json"},
         )
         seq_data = _get_json(
             f"https://rest.ensembl.org/sequence/id/{cand_tid}",
             params={"type": "cds", "content-type": "application/json"},
         )
         cds_seq = str(seq_data.get("seq") or "")
+        mane_prot = _translate_cds_to_protein(cds_seq)
         transl = tx_data.get("Translation") or {}
         exons = tx_data.get("Exon") or []
         chrom = str(tx_data.get("seq_region_name") or "")
         strand = int(tx_data.get("strand") or 1)
         t_start = int(transl.get("start") or 0)
         t_end = int(transl.get("end") or 0)
+
+        for m_item in tx_data.get("MANE") or []:
+            if str(m_item.get("type") or "") == "MANE_Select":
+                is_mane_select = True
+                mane_refseq = str(m_item.get("refseq_match") or mane_refseq)
+                break
+
         df_out = enumerate_cds_snv_coordinates(
             cds_seq,
             exons,
@@ -1197,6 +1356,8 @@ def fetch_mane_snv_map(
         )
         m_out = {
             "ensembl_transcript_id": cand_tid,
+            "refseq_transcript_id": mane_refseq,
+            "is_mane_select": bool(is_mane_select),
             "assembly": "GRCh38",
             "chrom": chrom,
             "strand": strand,
@@ -1204,6 +1365,8 @@ def fetch_mane_snv_map(
             "translation_end": t_end,
             "n_exons": len(exons),
             "cds_length_nt": len(cds_seq),
+            "mane_protein_seq": mane_prot,
+            "mane_cds_seq": cds_seq,
             "n_variants_snv_accessible": int(len(df_out)),
         }
         return m_out, df_out
@@ -1212,36 +1375,58 @@ def fetch_mane_snv_map(
     meta: dict[str, Any] = {}
     snv_df = pd.DataFrame(columns=cols)
 
-    init_tid = (ensembl_transcript_id or "").split(".")[0].strip()
-    if init_tid:
-        tried.add(init_tid)
-        meta, snv_df = _try_transcript(init_tid)
+    # First resolve the official MANE Select transcript for this gene from Ensembl when possible
+    sym_transcripts: list[dict[str, Any]] = []
+    if gene:
+        try:
+            sym_data = _get_json(
+                f"https://rest.ensembl.org/lookup/symbol/homo_sapiens/{gene}",
+                params={"expand": 1, "mane": 1, "content-type": "application/json"},
+            )
+            sym_transcripts = [
+                tr
+                for tr in (sym_data.get("Transcript") or [])
+                if tr.get("biotype") == "protein_coding" and tr.get("id")
+            ]
+        except Exception:
+            sym_transcripts = []
 
-    # Fallback: if no initial transcript or its CDS did not match canonical_seq (e.g. UniProt listed a short isoform),
-    # query Ensembl gene symbol and prioritize Ensembl canonical / MANE Select coding transcripts.
-    if snv_df.empty and gene:
-        sym_data = _get_json(
-            f"https://rest.ensembl.org/lookup/symbol/homo_sapiens/{gene}",
-            params={"expand": 1, "content-type": "application/json"},
+    def _mane_info(tr: dict[str, Any]) -> tuple[bool, str]:
+        for m_item in tr.get("MANE") or []:
+            if str(m_item.get("type") or "") == "MANE_Select":
+                return True, str(m_item.get("refseq_match") or "")
+        return False, ""
+
+    # Prioritize: (1) MANE Select, (2) Ensembl canonical, (3) user/UniProt supplied transcript, (4) longest coding
+    ordered_cands: list[tuple[str, str, bool]] = []
+    sym_transcripts.sort(
+        key=lambda tr: (
+            0 if _mane_info(tr)[0] else 1,
+            0 if tr.get("is_canonical") == 1 else 1,
+            -int(tr.get("length") or 0),
         )
-        transcripts = [
-            tr
-            for tr in (sym_data.get("Transcript") or [])
-            if tr.get("biotype") == "protein_coding" and tr.get("id")
-        ]
-        transcripts.sort(key=lambda tr: (0 if tr.get("is_canonical") == 1 else 1, -int(tr.get("length") or 0)))
-        for tr in transcripts:
-            cand_tid = str(tr["id"]).split(".")[0]
-            if cand_tid in tried:
-                continue
-            tried.add(cand_tid)
-            try:
-                m_cand, df_cand = _try_transcript(cand_tid)
-            except Exception:
-                continue
-            if not df_cand.empty:
-                meta, snv_df = m_cand, df_cand
-                break
+    )
+    for tr in sym_transcripts:
+        is_ms, refseq_m = _mane_info(tr)
+        ordered_cands.append((str(tr["id"]).split(".")[0], refseq_m, is_ms))
+
+    init_tid = (ensembl_transcript_id or "").split(".")[0].strip()
+    if init_tid and all(c[0] != init_tid for c in ordered_cands):
+        ordered_cands.insert(0 if not sym_transcripts else 1, (init_tid, "", False))
+
+    for cand_tid, refseq_m, is_ms in ordered_cands:
+        if cand_tid in tried:
+            continue
+        tried.add(cand_tid)
+        try:
+            m_cand, df_cand = _try_transcript(cand_tid, mane_refseq=refseq_m, is_mane_select=is_ms)
+        except Exception:
+            continue
+        if not df_cand.empty:
+            meta, snv_df = m_cand, df_cand
+            break
+        if not meta:
+            meta, snv_df = m_cand, df_cand
 
     if not meta:
         return {}, pd.DataFrame(columns=cols)
@@ -1768,6 +1953,50 @@ def annotate_dataset(
         for p in df["position_int"].to_numpy(dtype=float)
     ]
 
+    # Step 1 (earliest check): Fetch MANE Select transcript & validate library WT sequence against MANE Select
+    genomic_meta: dict[str, Any] = {}
+    snv_df = pd.DataFrame()
+    if cfg.annotations.fetch_genomic_coords:
+        try:
+            genomic_meta, snv_df = fetch_mane_snv_map(
+                gene, enst, canonical_seq, layout.data_reference
+            )
+            if genomic_meta.get("ensembl_transcript_id"):
+                enst = str(genomic_meta["ensembl_transcript_id"])
+        except Exception:
+            genomic_meta = {}
+            snv_df = pd.DataFrame()
+
+    mane_check = check_construct_vs_mane_select(
+        df,
+        mane_protein_seq=str(genomic_meta.get("mane_protein_seq") or ""),
+        canonical_seq=canonical_seq,
+        genomic_meta=genomic_meta,
+        mane_cds_seq=str(genomic_meta.get("mane_cds_seq") or ""),
+    )
+    if mane_check.get("status") == "MISMATCH":
+        import sys
+
+        sys.stderr.write(
+            f"[WARNING] {gene} construct WT sequence differs from {mane_check['reference_source']} "
+            f"({mane_check.get('ensembl_transcript_id') or 'canonical'}"
+            f"{'/' + mane_check['refseq_transcript_id'] if mane_check.get('refseq_transcript_id') else ''}): "
+            f"{mane_check['n_mismatches']} position mismatch(es) {mane_check['mismatch_labels']}, "
+            f"{mane_check['n_out_of_bounds']} out-of-bounds, {mane_check['n_variants_affected']} variants affected.\n"
+        )
+
+    if not snv_df.empty:
+        df = df.merge(snv_df, on="variant", how="left")
+        df["grch38_snv_ids"] = df["grch38_snv_ids"].fillna("")
+        df["hgvs_c_snvs"] = df["hgvs_c_snvs"].fillna("")
+        df["n_snv_alleles"] = df["n_snv_alleles"].fillna(0).astype(int)
+        df["snv_accessible"] = df["snv_accessible"].fillna(False).astype(bool)
+    else:
+        df["grch38_snv_ids"] = ""
+        df["hgvs_c_snvs"] = ""
+        df["n_snv_alleles"] = 0
+        df["snv_accessible"] = False
+
     # AlphaFold structure + AlphaMissense
     cif_path, am_df = fetch_alphafold_and_alphamissense(
         uniprot_id,
@@ -1805,36 +2034,6 @@ def annotate_dataset(
         df["gnomad_af"] = np.nan
         df["gnomad_ac"] = 0
         df["gnomad_hom"] = 0
-
-    # MANE Select / canonical Ensembl transcript GRCh38 SNV coordinate enumeration
-    genomic_meta: dict[str, Any] = {}
-    mane_tid = (gnomad_meta.get("mane_transcript_id") or enst or "").split(".")[0].strip()
-    if cfg.annotations.fetch_genomic_coords:
-        try:
-            genomic_meta, snv_df = fetch_mane_snv_map(
-                gene, mane_tid, canonical_seq, layout.data_reference
-            )
-            if not snv_df.empty:
-                df = df.merge(snv_df, on="variant", how="left")
-                df["grch38_snv_ids"] = df["grch38_snv_ids"].fillna("")
-                df["hgvs_c_snvs"] = df["hgvs_c_snvs"].fillna("")
-                df["n_snv_alleles"] = df["n_snv_alleles"].fillna(0).astype(int)
-                df["snv_accessible"] = df["snv_accessible"].fillna(False).astype(bool)
-            else:
-                df["grch38_snv_ids"] = ""
-                df["hgvs_c_snvs"] = ""
-                df["n_snv_alleles"] = 0
-                df["snv_accessible"] = False
-        except Exception:
-            df["grch38_snv_ids"] = ""
-            df["hgvs_c_snvs"] = ""
-            df["n_snv_alleles"] = 0
-            df["snv_accessible"] = False
-    else:
-        df["grch38_snv_ids"] = ""
-        df["hgvs_c_snvs"] = ""
-        df["n_snv_alleles"] = 0
-        df["snv_accessible"] = False
 
     # ClinVar: merge NCBI ClinVar (or skill JSON) with gnomAD's ClinVar table (keeping higher-star entry)
     cv_ncbi = pd.DataFrame()
@@ -2046,7 +2245,7 @@ def annotate_dataset(
     mis_snv_acc = int(df.loc[df["variant_category"] == "missense", "snv_accessible"].sum()) if "snv_accessible" in df.columns else 0
     mis_total_n = int((df["variant_category"] == "missense").sum())
     genomic_summary = {
-        **genomic_meta,
+        **{k: v for k, v in genomic_meta.items() if k not in {"mane_protein_seq", "mane_cds_seq"}},
         "n_scored_missense_snv_accessible": mis_snv_acc,
         "n_scored_missense_mnv_only": mis_total_n - mis_snv_acc,
         "frac_scored_missense_snv_accessible": round(mis_snv_acc / max(mis_total_n, 1), 4) if mis_total_n else None,
@@ -2058,12 +2257,16 @@ def annotate_dataset(
             "gene": gene,
             "length": prot_len,
             "ensembl_gene_id": gnomad_meta.get("gene_id") or up_info["ensembl_gene_id"],
-            "ensembl_transcript_id": gnomad_meta.get("mane_transcript_id") or enst,
+            "ensembl_transcript_id": genomic_meta.get("ensembl_transcript_id")
+            or gnomad_meta.get("mane_transcript_id")
+            or enst,
+            "refseq_transcript_id": genomic_meta.get("refseq_transcript_id") or "",
             "domains": domains,
             "functional_sites": up_info["functional_sites"][:25],
             "pdbs": up_info["pdbs"][:10],
             "function_summary": up_info["function_summary"],
         },
+        "mane_select_check": mane_check,
         "genomic_mapping": genomic_summary,
         "structure": {**struct_stats, "canonical_pdbs": canonical_pdbs_downloaded},
         "clinvar": clinvar_stats,

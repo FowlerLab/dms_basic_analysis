@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from dms_basic_analysis.annotate import (
+    check_construct_vs_mane_select,
     classify_clinvar_exact,
     classify_clinvar_significance,
     classify_oddspath_evidence,
@@ -465,6 +466,49 @@ def test_mane_snv_coordinate_enumeration_both_strands() -> None:
     r3c_rev = df_rev[df_rev["variant"] == "R3C"].iloc[0]
     assert r3c_rev["grch38_snv_ids"] == "17-105-G-A"
     assert r3c_rev["hgvs_c_snvs"] == "c.7C>T"
+
+
+def test_check_construct_vs_mane_select() -> None:
+    # MANE Select protein: M A D R (CDS: ATG GCT GAC CGT)
+    mane_prot = "MADR"
+    mane_cds = "ATGGCTGACCGT"
+    meta = {"ensembl_transcript_id": "ENST00000396373", "refseq_transcript_id": "NM_001987.5", "is_mane_select": True}
+
+    # Case 1: 100% match
+    df_ok = pd.DataFrame(
+        {
+            "variant": ["A2V", "D3E", "R4W"],
+            "variant_category": ["missense", "missense", "missense"],
+            "position": [2, 3, 4],
+            "wt_aa": ["A", "D", "R"],
+            "score_clean": [0.9, 1.0, 0.4],
+        }
+    )
+    chk_ok = check_construct_vs_mane_select(df_ok, mane_protein_seq=mane_prot, canonical_seq=mane_prot, genomic_meta=meta, mane_cds_seq=mane_cds)
+    assert chk_ok["status"] == "PASS"
+    assert chk_ok["n_positions_matched"] == 3
+    assert chk_ok["n_mismatches"] == 0
+
+    # Case 2: Construct carries D3E background mutation (with reversion E3D scored)
+    df_mm = pd.DataFrame(
+        {
+            "variant": ["A2V", "E3A", "E3D", "E3E", "R4W"],
+            "variant_category": ["missense", "missense", "missense", "synonymous", "missense"],
+            "position": [2, 3, 3, 3, 4],
+            "wt_aa": ["A", "E", "E", "E", "R"],
+            "score_clean": [0.95, 0.93, 0.85, 1.03, 0.40],
+        }
+    )
+    chk_mm = check_construct_vs_mane_select(df_mm, mane_protein_seq=mane_prot, canonical_seq=mane_prot, genomic_meta=meta, mane_cds_seq=mane_cds)
+    assert chk_mm["status"] == "MISMATCH"
+    assert chk_mm["severity"] == "CONSTRUCT_MISMATCH"
+    assert chk_mm["mismatch_labels"] == ["D3E"]
+    assert chk_mm["n_variants_affected"] == 3
+    mm0 = chk_mm["mismatches"][0]
+    assert mm0["mane_codon"] == "GAC"
+    assert mm0["reversion_variant"] == "E3D"
+    assert mm0["reversion_score_clean"] == 0.85
+    assert mm0["synonymous_score_clean"] == 1.03
 
 
 def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None:
