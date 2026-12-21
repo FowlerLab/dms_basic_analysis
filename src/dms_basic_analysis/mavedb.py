@@ -310,6 +310,26 @@ def export_mavedb_bundle(
     }
 
 
+def _resolve_mavedb_api_key(api_key: str | None = None) -> str:
+    """Resolve MAVEDB_API_KEY from explicit arg, environment, or ~/.env without ever logging it."""
+    if api_key and api_key.strip():
+        return api_key.strip()
+    env_val = (os.environ.get("MAVEDB_API_KEY") or "").strip()
+    if env_val:
+        return env_val
+    dotenv_path = Path("~/.env").expanduser()
+    if dotenv_path.exists():
+        for raw_ln in dotenv_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = raw_ln.strip()
+            if ln.startswith("export "):
+                ln = ln[len("export "):].strip()
+            if ln.startswith("MAVEDB_API_KEY="):
+                val = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val
+    return ""
+
+
 def _mavedb_headers(api_key: str | None) -> dict[str, str]:
     headers = {"Accept": "application/json", "User-Agent": "FowlerLab-dms-basic-analysis/0.1"}
     if api_key:
@@ -378,11 +398,11 @@ def upload_mavedb_draft(
     Pass `score_set_urn` to replace an existing private draft (`tmp:...`) in place via PUT + re-upload.
     Never calls `/publish` — the scientist reviews the private draft on mavedb.org before publishing.
     """
-    key = (api_key or os.environ.get("MAVEDB_API_KEY") or "").strip()
+    key = _resolve_mavedb_api_key(api_key)
     if not key:
         raise RuntimeError(
             "Missing MaveDB API key. Sign in at https://www.mavedb.org -> User icon (top right) -> "
-            "Settings -> API Key, then set `export MAVEDB_API_KEY=...` (or pass `--api-key`)."
+            "Settings -> API Key, then set `MAVEDB_API_KEY` in `~/.env` or your environment."
         )
 
     sess = session or requests.Session()
@@ -520,10 +540,10 @@ def delete_mavedb_draft(
 
     Strictly verifies `private == True` and `publishedDate is None` before sending DELETE.
     """
-    key = (api_key or os.environ.get("MAVEDB_API_KEY") or "").strip()
+    key = _resolve_mavedb_api_key(api_key)
     if not key:
         raise RuntimeError(
-            "Missing MaveDB API key. Set `export MAVEDB_API_KEY=...` (or pass `--api-key`)."
+            "Missing MaveDB API key. Set `MAVEDB_API_KEY` in `~/.env` or your environment (or pass `--api-key`)."
         )
     target_urn = urn.strip()
     if not target_urn:
@@ -634,7 +654,7 @@ def fetch_mavedb_annotations(
 
     No API key is required for public score sets; set `MAVEDB_API_KEY` (or pass `api_key`) for private drafts.
     """
-    key = (api_key or os.environ.get("MAVEDB_API_KEY") or "").strip() or None
+    key = _resolve_mavedb_api_key(api_key) or None
     sess = session or requests.Session()
     headers = _mavedb_headers(key)
     api = base_url.rstrip("/")
