@@ -25,6 +25,7 @@ from dms_basic_analysis.plotting import (
 )
 from dms_basic_analysis.qc_filter import (
     FilterAudit,
+    apply_position_offset,
     compute_replicate_correlations,
     detect_outlier_replicates,
     detect_replicate_columns,
@@ -125,6 +126,12 @@ def run_filter_step(cfg: AnalysisConfig, layout: ProjectLayout) -> tuple[pd.Data
     if not scores_path.exists():
         raise FileNotFoundError(f"Missing {scores_path}. Run `dms-analysis fetch` first.")
     raw_df = read_scores_table(scores_path)
+    if cfg.protein.position_offset:
+        raw_df = apply_position_offset(
+            raw_df,
+            cfg.protein.position_offset,
+            min_pos=cfg.protein.position_offset_min_pos,
+        )
     clean_df, audit = filter_and_reaggregate(
         raw_df, cfg.filtering, score_prefix=cfg.assay.score_column_prefix
     )
@@ -218,6 +225,13 @@ def run_plot_step(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, dict[
     )
     st_info = ann_sum.get("structure") or {}
 
+    scored_pos_s = pos_df.loc[pos_df["n_missense"] > 0, "position"]
+    assayed_range: tuple[int, int] | None = None
+    if len(scored_pos_s):
+        a_lo, a_hi = int(scored_pos_s.min()), int(scored_pos_s.max())
+        if (a_hi - a_lo + 1) < int(0.85 * prot_len):
+            assayed_range = (a_lo, a_hi)
+
     figs: dict[str, dict[str, str]] = {}
     figs["00_domain_architecture"] = plot_domain_architecture(
         gene,
@@ -226,6 +240,7 @@ def run_plot_step(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, dict[
         construct_tag=cfg.assay.construct_tag,
         functional_sites=cfg.protein.functional_sites or None,
         canonical_pdbs=st_info.get("canonical_pdbs") or cfg.protein.canonical_pdbs or None,
+        assayed_range=assayed_range,
         out_dir=layout.figures,
     )
     figs["01_qc_replicates"] = plot_qc_replicates(

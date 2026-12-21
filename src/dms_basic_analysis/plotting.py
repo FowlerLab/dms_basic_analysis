@@ -77,6 +77,17 @@ def _clinvar_exact_color(row: Any, fallback_class: str = "VUS") -> str:
 # ---------------------------------------------------------------------------
 
 
+def _detect_assayed_span(pos_df: pd.DataFrame) -> tuple[int, int, bool]:
+    """Return (start, end, is_tiled) for assayed missense positions relative to full protein length."""
+    prot_len = int(pos_df["position"].max()) if len(pos_df) else 1
+    scored = pos_df.loc[pos_df["n_missense"] > 0, "position"]
+    if len(scored) == 0:
+        return 1, prot_len, False
+    lo, hi = int(scored.min()), int(scored.max())
+    is_tiled = (hi - lo + 1) < int(0.75 * prot_len)
+    return (lo, hi, True) if is_tiled else (1, prot_len, False)
+
+
 def plot_domain_architecture(
     gene: str,
     prot_len: int,
@@ -85,6 +96,7 @@ def plot_domain_architecture(
     construct_tag: str = "",
     functional_sites: list[dict[str, Any]] | None = None,
     canonical_pdbs: list[dict[str, Any]] | None = None,
+    assayed_range: tuple[int, int] | None = None,
     out_dir: Path,
 ) -> dict[str, str]:
     """Draw a publication-style linear domain architecture schematic with construct tag & PDB spans."""
@@ -149,16 +161,53 @@ def plot_domain_architecture(
         )
         ax.add_patch(rect)
         txt_col = "#0f172a" if is_linker else "white"
+        frac_w = (de - ds) / max(prot_len, 1)
+        if frac_w >= 0.085 or (prot_len <= 600 and (de - ds) >= 55):
+            lbl_txt = f"{name}\n({ds}–{de})"
+            lbl_fs = 7.8
+        elif frac_w >= 0.045 or (prot_len <= 600 and (de - ds) >= 25):
+            lbl_txt = f"{name.split()[0]}\n{ds}–{de}"
+            lbl_fs = 6.8
+        else:
+            lbl_txt = name.split()[0]
+            lbl_fs = 6.2
         ax.text(
             0.5 * (ds + de),
             0.0,
-            f"{name}\n({ds}–{de})" if (de - ds) >= 55 else f"{name.split()[0]}\n{ds}–{de}",
+            lbl_txt,
             ha="center",
             va="center",
-            fontsize=7.8 if (de - ds) >= 55 else 7.0,
+            fontsize=lbl_fs,
             fontweight="bold",
             color=txt_col,
             zorder=4,
+        )
+
+    # Optional assayed tile highlight band (for sub-region / tiled MAVE libraries)
+    if assayed_range is not None:
+        as_s, as_e = int(assayed_range[0]), int(assayed_range[1])
+        tile_rect = Rectangle(
+            (as_s, -0.34),
+            max(1, as_e - as_s),
+            0.68,
+            facecolor="none",
+            edgecolor="#CA7682",
+            lw=2.2,
+            ls="--",
+            zorder=5,
+        )
+        ax.add_patch(tile_rect)
+        ax.text(
+            0.5 * (as_s + as_e),
+            -0.38,
+            f"Assayed tile (aa {as_s}–{as_e})",
+            ha="center",
+            va="top",
+            fontsize=7.6,
+            fontweight="bold",
+            color="#943744",
+            bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="#CA7682", alpha=0.92),
+            zorder=6,
         )
 
     # Key landmark annotations above the bar
@@ -195,12 +244,13 @@ def plot_domain_architecture(
                 color="#334155",
             )
 
-    x_left = -max(34, int(prot_len * 0.14)) if (construct_tag and "c-term" not in tag_l) else -10
-    x_right = prot_len + (max(34, int(prot_len * 0.14)) if (construct_tag and "c-term" in tag_l) else 15)
+    x_left = -max(34, int(prot_len * 0.14)) if (construct_tag and "c-term" not in tag_l) else -max(10, int(prot_len * 0.015))
+    x_right = prot_len + (max(34, int(prot_len * 0.14)) if (construct_tag and "c-term" in tag_l) else max(15, int(prot_len * 0.015)))
     ax.set_xlim(x_left, x_right)
-    ax.set_ylim(-1.05, 1.15)
+    ax.set_ylim(-1.12, 1.18)
     ax.set_yticks([])
-    ticks = [1] + [t for t in range(50, prot_len, 50) if (prot_len - t) >= 15] + [prot_len]
+    tick_step = 200 if prot_len > 1200 else (100 if prot_len > 500 else 50)
+    ticks = [1] + [t for t in range(tick_step, prot_len, tick_step) if (prot_len - t) >= int(tick_step * 0.35)] + [prot_len]
     ax.set_xticks(ticks)
     ax.set_xlabel(f"{gene} amino acid position (length = {prot_len} aa)")
     ax.set_title(f"{gene} — Domain Architecture, Construct Tag & Structural Coverage", fontsize=11.5, fontweight="bold", pad=8)
@@ -319,18 +369,24 @@ def plot_qc_replicates(
     # Row 3 left: Positional missense coverage
     ax_cov = fig.add_subplot(gs[2, : n_cols - 1])
     dpal = _domain_palette(domains)
+    span_lo, span_hi, is_tiled = _detect_assayed_span(pos_df)
+    pos_view = pos_df[(pos_df["position"] >= span_lo) & (pos_df["position"] <= span_hi)] if is_tiled else pos_df
     for d in domains:
         ax_cov.axvspan(int(d["start"]), int(d["end"]), color=dpal.get(d["name"], "#94a3b8"), alpha=0.14)
-    pct_cov = 100.0 * pos_df["n_missense"].to_numpy(dtype=float) / 19.0
-    ax_cov.fill_between(pos_df["position"], 0, pct_cov, color="#63A1C4", alpha=0.38)
-    ax_cov.plot(pos_df["position"], pct_cov, color="#176082", lw=0.9)
-    mean_cov = float(np.mean(pct_cov))
+    pct_cov = 100.0 * pos_view["n_missense"].to_numpy(dtype=float) / 19.0
+    ax_cov.fill_between(pos_view["position"], 0, pct_cov, color="#63A1C4", alpha=0.38)
+    ax_cov.plot(pos_view["position"], pct_cov, color="#176082", lw=0.9)
+    mean_cov = float(np.mean(pct_cov)) if len(pct_cov) else 0.0
     ax_cov.axhline(mean_cov, color="#334155", ls="--", lw=1.0, label=f"Mean coverage: {mean_cov:.1f}%")
-    ax_cov.set_xlim(1, int(pos_df["position"].max()))
+    if is_tiled:
+        ax_cov.set_xlim(max(1, span_lo - 3), min(int(pos_df["position"].max()), span_hi + 3))
+        ax_cov.set_title(f"{gene} Positional Missense Coverage (aa {span_lo}–{span_hi}, Post-Filter)")
+    else:
+        ax_cov.set_xlim(1, int(pos_df["position"].max()))
+        ax_cov.set_title(f"{gene} Positional Missense Coverage (Post-Filter)")
     ax_cov.set_ylim(0, 105)
     ax_cov.set_xlabel("Residue position")
     ax_cov.set_ylabel("Missense coverage (% of 19)")
-    ax_cov.set_title(f"{gene} Positional Missense Coverage (Post-Filter)")
     ax_cov.legend(loc="lower right", frameon=True)
 
     # Row 3 right: Smooth integer-aligned barcode support histogram (fixes half-integer comb binning!)
@@ -442,8 +498,10 @@ def plot_domain_heatmap(
     cmap = get_fowler_diverging_cmap(bad_color=NEUTRAL_GRAY)
     norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
 
-    n_panels = max(1, int(np.ceil(prot_len / 170.0)))
-    chunk = int(np.ceil(prot_len / n_panels))
+    span_lo, span_hi, is_tiled = _detect_assayed_span(pos_df)
+    span_len = span_hi - span_lo + 1
+    n_panels = max(1, int(np.ceil(span_len / 170.0)))
+    chunk = int(np.ceil(span_len / n_panels))
 
     fig = plt.figure(figsize=(16.5, 4.35 * n_panels + 1.0))
     outer = fig.add_gridspec(n_panels, 1, hspace=0.40)
@@ -455,8 +513,8 @@ def plot_domain_heatmap(
 
     im_handle = None
     for pidx in range(n_panels):
-        p_start = pidx * chunk + 1
-        p_end = min(prot_len, (pidx + 1) * chunk)
+        p_start = span_lo + pidx * chunk
+        p_end = min(span_hi, span_lo + (pidx + 1) * chunk - 1)
         width = p_end - p_start + 1
         sub_gs = outer[pidx].subgridspec(4, 1, height_ratios=[0.22, 0.14, 0.60, 2.55], hspace=0.06)
 
@@ -1229,19 +1287,24 @@ def plot_vep_predictors(
 
     ax_p = fig.add_subplot(gs[1, :])
     dpal = _domain_palette(domains)
+    span_lo, span_hi, is_tiled = _detect_assayed_span(pos_df)
+    pos_view = pos_df[(pos_df["position"] >= span_lo) & (pos_df["position"] <= span_hi)] if is_tiled else pos_df
     for d in domains:
         ax_p.axvspan(int(d["start"]), int(d["end"]), color=dpal.get(d["name"], "#cbd5e1"), alpha=0.14)
 
-    pos = pos_df["position"].to_numpy()
-    m_sc = pos_df["mean_score"].to_numpy(dtype=float)
-    m_am = pos_df["mean_am"].to_numpy(dtype=float)
+    pos = pos_view["position"].to_numpy()
+    m_sc = pos_view["mean_score"].to_numpy(dtype=float)
+    m_am = pos_view["mean_am"].to_numpy(dtype=float)
 
     l1 = ax_p.plot(pos, m_sc, color="#1D7AAB", lw=1.2, label="Positional mean score (left axis)")
     ax_p.axhline(1.0, color="#64748b", ls=":", lw=0.9, alpha=0.7)
     ax_p.set_ylabel("Mean score", color="#176082")
     ax_p.tick_params(axis="y", labelcolor="#176082")
     ax_p.set_xlabel("Residue position")
-    ax_p.set_xlim(1, int(pos_df["position"].max()))
+    if is_tiled:
+        ax_p.set_xlim(max(1, span_lo - 3), min(int(pos_df["position"].max()), span_hi + 3))
+    else:
+        ax_p.set_xlim(1, int(pos_df["position"].max()))
 
     ax_r = ax_p.twinx()
     l2 = ax_r.plot(pos, m_am, color="#CA7682", lw=1.1, alpha=0.88, label="Positional mean AlphaMissense (right axis)")
@@ -1622,7 +1685,11 @@ def plot_position_clustering(
             label=f"C{s.cluster_id} (bur={100*(s.frac_buried or 0):.0f}%, AM={s.mean_alphamissense or 0:.2f})",
         )
     ax_seq.axhline(wt_center, color="#0f172a", ls=":", lw=1.0)
-    ax_seq.set_xlim(1, int(pos_df["position"].max()))
+    span_lo, span_hi, is_tiled = _detect_assayed_span(pos_df)
+    if is_tiled:
+        ax_seq.set_xlim(max(1, span_lo - 3), min(int(pos_df["position"].max()), span_hi + 3))
+    else:
+        ax_seq.set_xlim(1, int(pos_df["position"].max()))
     ax_seq.set_xlabel("Residue position")
     ax_seq.set_ylabel("Positional mean score")
     ax_seq.set_title("Linear Sequence Map of Position Clusters")

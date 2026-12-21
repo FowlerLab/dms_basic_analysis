@@ -91,7 +91,20 @@ def generate_report(
     n_non = int((clean_df["variant_category"] == "nonsense").sum())
     theo_mis = prot_len * 19
     cov_pct = 100.0 * n_mis / max(theo_mis, 1)
-    pos_scored = int((pos_df["n_missense"] > 0).sum())
+    scored_pos_series = pos_df.loc[pos_df["n_missense"] > 0, "position"]
+    pos_scored = int(len(scored_pos_series))
+    is_tiled = pos_scored > 0 and (int(scored_pos_series.max()) - int(scored_pos_series.min()) + 1) < int(0.75 * prot_len)
+    if is_tiled:
+        tile_lo, tile_hi = int(scored_pos_series.min()), int(scored_pos_series.max())
+        tile_len = tile_hi - tile_lo + 1
+        tile_theo = tile_len * 19
+        tile_cov_pct = 100.0 * n_mis / max(tile_theo, 1)
+        cov_display = (
+            f"**{tile_cov_pct:.1f}%** of assayed tile aa {tile_lo}–{tile_hi} "
+            f"({n_mis:,} / {tile_theo:,}; {pos_scored}/{tile_len} positions · {cov_pct:.1f}% of full-length {prot_len} aa)"
+        )
+    else:
+        cov_display = f"**{cov_pct:.1f}%** ({n_mis:,} / {theo_mis:,}; {pos_scored}/{prot_len} positions)"
 
     syn_t = filter_audit.get("synonymous_thresholds") or {}
     low_cut = syn_t.get("lower_cutoff")
@@ -149,7 +162,7 @@ def generate_report(
             "| Metric | Value |",
             "| :--- | :--- |",
             f"| Scored variants (post-filter) | **{filter_audit['n_output_variants']:,}** ({n_mis:,} missense, {n_syn:,} synonymous, {n_del:,} 3-nt del, {n_non:,} nonsense) |",
-            f"| Missense coverage | **{cov_pct:.1f}%** ({n_mis:,} / {theo_mis:,}; {pos_scored}/{prot_len} positions) |",
+            f"| Missense coverage | {cov_display} |",
             f"| Replicates kept / excluded | Kept: `{filter_audit.get('kept_replicates')}` · Excluded: `{filter_audit.get('excluded_replicates') or 'none'}` |",
             f"| Kept-replicate correlation | Mean Pearson *r* = **{_fmt_num(filter_audit.get('kept_pairwise_pearson_mean'))}** · Spearman *ρ* = **{_fmt_num(filter_audit.get('kept_pairwise_spearman_mean'))}** |",
             f"| Synonymous 2.5–97.5% range | {_fmt_num(low_cut)} – {_fmt_num(high_cut)} (median {_fmt_num(syn_t.get('synonymous_median'))}; {_fmt_num(frac_mis_low, 1, '%')} low / {_fmt_num(frac_mis_high, 1, '%')} high missense) |",
@@ -674,6 +687,11 @@ def _build_multilayer_3d_viewer_html(
         "blb_res": blb_res,
         "score_stops": FOWLER_SCORE_STOPS,
         "wt_center": cfg.assay.wt_expected,
+        "default_zoom_range": (
+            [int(cfg.protein.focus_structure_range[0]), int(cfg.protein.focus_structure_range[1])]
+            if len(cfg.protein.focus_structure_range) == 2
+            else None
+        ),
         "legends": {
             "domains": dom_legend,
             "score": 'Fowler Lab scale: <span class="swatch" style="background:#176082"></span> Reduced / LoF · <span class="swatch" style="background:#FAF9FA;border:1px solid #A0A0A0"></span> WT (1.0) · <span class="swatch" style="background:#CA7682"></span> / <span class="swatch" style="background:#3A060D"></span> Increased / GoF · <span class="swatch" style="background:#E0E0E0"></span> Unscored',
@@ -796,7 +814,13 @@ def _build_multilayer_3d_viewer_html(
           viewer.clear();
           viewer.addModel(stObj.pdb, "pdb");
           applyStyle();
-          viewer.zoomTo();
+          if (DATA.default_zoom_range && DATA.default_zoom_range.length === 2) {{
+            var resList = [];
+            for (var r = DATA.default_zoom_range[0]; r <= DATA.default_zoom_range[1]; r++) resList.push(r);
+            viewer.zoomTo({{resi: resList}});
+          }} else {{
+            viewer.zoomTo();
+          }}
           viewer.render();
         }}
 

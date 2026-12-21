@@ -28,6 +28,8 @@ class ProteinConfig:
     ensembl_gene_id: str = ""
     ensembl_transcript_id: str = ""
     protein_length: int | None = None
+    position_offset: int = 0  # Add to construct residue position -> canonical UniProt position (e.g. +681 for BDD-F8 light chain)
+    position_offset_min_pos: int = 1  # Apply position_offset only to construct positions >= this value
     pdb_id: str = ""
     pdb_chain: str = "A"
     preferred_structure: str = "alphafold"  # "alphafold" or "pdb"

@@ -115,6 +115,59 @@ def normalize_variant_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+_SHORT_VAR_RE = re.compile(r"^([A-Za-z*]+)(\d+)(.*)$")
+_HGVSP_SINGLE_RE = re.compile(r"^(p\.\(?[A-Z][a-z]{2})(\d+)(.+)$")
+
+
+def apply_position_offset(
+    df: pd.DataFrame,
+    offset: int,
+    *,
+    min_pos: int = 1,
+) -> pd.DataFrame:
+    """Remap construct residue positions/variants to canonical UniProt coordinates by +offset.
+
+    Rows with variant_category in {'WT', 'standard'} or numeric position < min_pos are left unshifted
+    (supporting internal deletion constructs such as B-domain-deleted Factor VIII). Original values
+    are preserved in `construct_position` and `construct_variant`.
+    """
+    if not offset:
+        return df
+    out = normalize_variant_columns(df)
+    out["construct_position"] = out["position"]
+    out["construct_variant"] = out["variant"].astype(str)
+
+    cats = out["variant_category"].astype(str)
+    pos_num = pd.to_numeric(out["position"], errors="coerce")
+    shift_mask = (~cats.isin({"WT", "standard"})) & pos_num.notna() & (pos_num >= min_pos)
+
+    new_pos = pos_num.copy()
+    new_pos.loc[shift_mask] = pos_num.loc[shift_mask] + int(offset)
+    out["position"] = new_pos
+
+    new_vars = out["variant"].astype(str).tolist()
+    has_hgvsp = "hgvs_p" in out.columns
+    new_hgvsp = out["hgvs_p"].astype(str).tolist() if has_hgvsp else []
+
+    for idx in np.where(shift_mask.to_numpy())[0]:
+        old_p = int(pos_num.iloc[idx])
+        shifted_p = old_p + int(offset)
+        v_str = new_vars[idx].strip()
+        m_v = _SHORT_VAR_RE.match(v_str)
+        if m_v and int(m_v.group(2)) == old_p:
+            new_vars[idx] = f"{m_v.group(1)}{shifted_p}{m_v.group(3)}"
+        if has_hgvsp:
+            h_str = new_hgvsp[idx].strip()
+            m_h = _HGVSP_SINGLE_RE.match(h_str)
+            if m_h and int(m_h.group(2)) == old_p:
+                new_hgvsp[idx] = f"{m_h.group(1)}{shifted_p}{m_h.group(3)}"
+
+    out["variant"] = new_vars
+    if has_hgvsp:
+        out["hgvs_p"] = new_hgvsp
+    return out
+
+
 def compute_replicate_correlations(
     df: pd.DataFrame, reps: list[int], prefix: str = "score"
 ) -> tuple[dict[str, float], dict[str, float]]:
