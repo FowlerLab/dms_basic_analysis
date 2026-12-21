@@ -935,60 +935,74 @@ def plot_class_and_clinvar_histogram(
     ]
     ax_op.axhline(1.925, color="#cbd5e1", ls="--", lw=0.8, zorder=1)
 
-    has_any_op = False
-    for y_r, r_lbl, op_val, str_lbl, is_ben, is_prim in op_rows:
-        if op_val is None or not np.isfinite(op_val) or op_val <= 0:
-            ax_op.text(
-                1.0,
-                y_r,
-                "N/A (0 controls)",
-                ha="center",
-                va="center",
-                fontsize=7.0,
-                color="#64748b",
-                style="italic",
-                bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.85),
-                zorder=4,
-            )
-            continue
-        has_any_op = True
-        x_plot = float(np.clip(op_val, x_min_op * 1.15, x_max_op * 0.85))
-        if (not is_ben) and op_val > 2.08:
-            col_m = "#943744" if op_val > 18.7 else ("#CA7682" if op_val > 4.3 else "#D68F99")
-        elif is_ben and op_val < 0.48:
-            col_m = "#176082" if op_val < 0.053 else ("#1D7AAB" if op_val < 0.23 else "#63A1C4")
-        else:
-            col_m = "#808080"
-        lw_seg = 2.6 if is_prim else 1.5
-        sz_pt = 64 if is_prim else 40
-        ax_op.plot([1.0, x_plot], [y_r, y_r], color=col_m, lw=lw_seg, alpha=0.92 if is_prim else 0.65, zorder=3)
-        ax_op.scatter(
-            [x_plot],
-            [y_r],
-            s=sz_pt,
-            color=col_m,
-            edgecolors="#0f172a" if is_prim else "white",
-            linewidths=0.9,
-            zorder=4,
-        )
-        short_str = str_lbl.replace("PS3_", "").replace("BS3_", "").replace("Indeterminate", "Indet.")
-        val_txt = f"{op_val:.2f} ({short_str})"
-        if x_plot >= 1.0:
-            ha_t, x_t = ("right", x_plot * 0.78) if x_plot > 14.0 else ("left", x_plot * 1.18)
-        else:
-            ha_t, x_t = ("left", x_plot * 1.25) if x_plot < 0.06 else ("right", x_plot * 0.84)
+    has_any_op = any(
+        (r[2] is not None and np.isfinite(r[2]) and r[2] > 0) for r in op_rows
+    )
+    if not has_any_op:
         ax_op.text(
-            x_t,
-            y_r,
-            val_txt,
-            ha=ha_t,
+            1.0,
+            1.95,
+            f"Insufficient ≥{min_stars}★ ClinVar controls\n(P/LP={len(plp_df)}, B/LB={len(blb_df)}) for OddsPath calibration",
+            ha="center",
             va="center",
-            fontsize=7.1,
-            fontweight="bold" if is_prim else "normal",
-            color="#0f172a" if is_prim else "#475569",
-            bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.82),
+            fontsize=8.1,
+            color="#334155",
+            bbox=dict(boxstyle="round,pad=0.35", fc="white", ec=NEUTRAL_GRAY, alpha=0.94),
             zorder=5,
         )
+    else:
+        for y_r, r_lbl, op_val, str_lbl, is_ben, is_prim in op_rows:
+            if op_val is None or not np.isfinite(op_val) or op_val <= 0:
+                ax_op.text(
+                    1.0,
+                    y_r,
+                    "N/A (0 controls)",
+                    ha="center",
+                    va="center",
+                    fontsize=7.0,
+                    color="#64748b",
+                    style="italic",
+                    bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.85),
+                    zorder=4,
+                )
+                continue
+            x_plot = float(np.clip(op_val, x_min_op * 1.15, x_max_op * 0.85))
+            if (not is_ben) and op_val > 2.08:
+                col_m = "#943744" if op_val > 18.7 else ("#CA7682" if op_val > 4.3 else "#D68F99")
+            elif is_ben and op_val < 0.48:
+                col_m = "#176082" if op_val < 0.053 else ("#1D7AAB" if op_val < 0.23 else "#63A1C4")
+            else:
+                col_m = "#808080"
+            lw_seg = 2.6 if is_prim else 1.5
+            sz_pt = 64 if is_prim else 40
+            ax_op.plot([1.0, x_plot], [y_r, y_r], color=col_m, lw=lw_seg, alpha=0.92 if is_prim else 0.65, zorder=3)
+            ax_op.scatter(
+                [x_plot],
+                [y_r],
+                s=sz_pt,
+                color=col_m,
+                edgecolors="#0f172a" if is_prim else "white",
+                linewidths=0.9,
+                zorder=4,
+            )
+            short_str = str_lbl.replace("PS3_", "").replace("BS3_", "").replace("Indeterminate", "Indet.")
+            val_txt = f"{op_val:.2f} ({short_str})"
+            if x_plot >= 1.0:
+                ha_t, x_t = ("right", x_plot * 0.78) if x_plot > 14.0 else ("left", x_plot * 1.18)
+            else:
+                ha_t, x_t = ("left", x_plot * 1.25) if x_plot < 0.06 else ("right", x_plot * 0.84)
+            ax_op.text(
+                x_t,
+                y_r,
+                val_txt,
+                ha=ha_t,
+                va="center",
+                fontsize=7.1,
+                fontweight="bold" if is_prim else "normal",
+                color="#0f172a" if is_prim else "#475569",
+                bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.82),
+                zorder=5,
+            )
 
     ax_op.set_yticks([r[0] for r in op_rows])
     ax_op.set_yticklabels([r[1] for r in op_rows], fontsize=7.6)
@@ -998,16 +1012,6 @@ def plot_class_and_clinvar_histogram(
     ax_op.minorticks_off()
     ax_op.set_xlabel("OddsPath (log scale; ← BS3 Benign | PS3 Pathogenic →)")
     ax_op.set_title("ACMG/AMP OddsPath (Both Directions; ★ = Primary)", fontsize=9.6, fontweight="bold")
-    if not has_any_op:
-        ax_op.text(
-            1.0,
-            2.1,
-            "Insufficient ClinVar controls\nfor OddsPath calibration",
-            ha="center",
-            va="center",
-            fontsize=8.3,
-            color="#475569",
-        )
 
     fig.suptitle(
         f"{gene} — Assay Distributions, ClinVar ≥{min_stars}★ Controls, ROC Curve & OddsPath (SpliceAI ≤ {sa_cut:.2f})",
