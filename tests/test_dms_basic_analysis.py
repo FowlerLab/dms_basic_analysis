@@ -468,7 +468,7 @@ def test_mane_snv_coordinate_enumeration_both_strands() -> None:
 
 
 def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None:
-    assert to_mavehgvs_pro("WT", variant_category="WT") == "_wt"
+    assert to_mavehgvs_pro("WT", variant_category="WT") == "p.="
     assert to_mavehgvs_pro("R369W", variant_category="missense") == "p.Arg369Trp"
     assert to_mavehgvs_pro("S2S", variant_category="synonymous") == "p.Ser2="
     assert to_mavehgvs_pro("S2-", variant_category="3nt deletion") == "p.Ser2del"
@@ -489,6 +489,8 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
         {
             "variant": ["WT", "R369W", "S2S", "S2-", "E10fs"],
             "variant_category": ["WT", "missense", "synonymous", "3nt deletion", "frameshift"],
+            "position": [np.nan, 369, 2, 2, 10],
+            "wt_aa": ["", "R", "S", "S", "E"],
             "score_clean": [1.0, 2.48, 1.02, 0.90, 0.40],
             "score_clean_se": [0.0, 0.08, 0.03, 0.05, 0.10],
             "score_clean_sd": [0.0, 0.11, 0.04, 0.07, 0.14],
@@ -503,14 +505,19 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
         json.dumps({"kept_replicates": [1, 2], "excluded_replicates": [3]}),
         encoding="utf-8",
     )
+    # Deliberately put 'T' at pos 2 in canonical UniProt to verify construct reconciliation ('T2S')
     (layout.data_reference / "uniprot.json").write_text(
-        json.dumps({"sequence": {"value": "MS" + "A" * 10}}),
+        json.dumps({"sequence": {"value": "MT" + "A" * 10}}),
         encoding="utf-8",
     )
 
     bundle = export_mavedb_bundle(cfg, layout, license_id=1)
     assert bundle["n_variants_exported"] == 4  # frameshift skipped cleanly
     assert bundle["n_variants_skipped"] == 1
+    assert bundle["construct_vs_canonical_diffs"] == ["T2S"]
+    # Standard columns (score/se/sd) must NOT appear in score_columns_metadata.json
+    score_meta = json.loads(Path(bundle["score_columns_metadata"]).read_text(encoding="utf-8"))
+    assert not ({"score", "se", "sd"} & set(score_meta.keys()))
     assert Path(bundle["scores_csv"]).exists() and Path(bundle["counts_csv"]).exists()
 
     # Offline mocked requests.Session verifying exact headers, private draft creation, and zero /publish call
@@ -600,7 +607,7 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
                 }
             )
 
-        def post(self, url: str, json: object = None, files: object = None, headers: dict | None = None, timeout: int = 60) -> _FakeResp:
+        def post(self, url: str, json: object = None, files: object = None, data: object = None, headers: dict | None = None, timeout: int = 60) -> _FakeResp:
             self.calls.append(("POST", url, headers or {}))
             assert "/publish" not in url  # Strict invariant: never auto-publish
             if url.endswith("/experiments/"):

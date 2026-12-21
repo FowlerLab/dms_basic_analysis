@@ -59,7 +59,7 @@ def to_mavehgvs_pro(
         hp = ""
 
     if v.upper() == "WT" or cat == "wt":
-        return "_wt"
+        return "p.="
     if cat == "frameshift" or "fs" in hp.lower():
         return None
 
@@ -175,13 +175,11 @@ def export_mavedb_bundle(
     work = work.drop_duplicates(subset=["hgvs_pro"], keep="first").reset_index(drop=True)
 
     # Build scores.csv (strictly MaveDB-compatible columns: hgvs_pro + score + numeric QC columns)
+    # Note: MaveDB rejects metadata entries for standard score columns (`score`, `se`, `sd`), so only
+    # custom QC columns are recorded in `score_columns_metadata.json`.
     scores_out = pd.DataFrame({"hgvs_pro": work["hgvs_pro"], "score": work["score_clean"]})
-    score_col_meta: dict[str, dict[str, str]] = {
-        "score": {
-            "description": f"Mean clean {cfg.assay.assay_type} score normalized to WT = {cfg.assay.wt_expected:.1f}",
-            "details": f"Computed across kept biological replicates {audit.get('kept_replicates', [])} (excluded: {audit.get('excluded_replicates', [])}).",
-        }
-    }
+    standard_score_cols = {"score", "se", "sd"}
+    score_col_meta: dict[str, dict[str, str]] = {}
     optional_score_cols = [
         ("score_clean_se", "se", "Standard error of the mean across kept replicates"),
         ("score_clean_sd", "sd", "Sample standard deviation across kept replicates (ddof=1)"),
@@ -193,7 +191,8 @@ def export_mavedb_bundle(
     for src_col, dst_col, desc in optional_score_cols:
         if src_col in work.columns:
             scores_out[dst_col] = work[src_col]
-            score_col_meta[dst_col] = {"description": desc}
+            if dst_col not in standard_score_cols:
+                score_col_meta[dst_col] = {"description": desc}
 
     scores_csv = mave_dir / "scores.csv"
     scores_out.to_csv(scores_csv, index=False)
@@ -235,6 +234,24 @@ def export_mavedb_bundle(
         up_raw = json.loads(up_cache.read_text(encoding="utf-8"))
         canonical_seq = str((up_raw.get("sequence") or {}).get("value") or "")
 
+    # Reconcile targetSequence with actual assayed construct wt_aa (e.g., plasmid background SNPs like D311E)
+    target_seq = canonical_seq
+    construct_diffs: list[str] = []
+    if canonical_seq and "position" in work.columns and "wt_aa" in work.columns:
+        seq_chars = list(canonical_seq)
+        wt_obs = work.dropna(subset=["position", "wt_aa"])
+        for pos_val, grp in wt_obs.groupby("position"):
+            try:
+                p_int = int(pos_val)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= p_int <= len(seq_chars):
+                obs_wt = str(grp["wt_aa"].mode().iloc[0]).strip().upper()
+                if len(obs_wt) == 1 and obs_wt in AA1_TO_3 and obs_wt != seq_chars[p_int - 1]:
+                    construct_diffs.append(f"{seq_chars[p_int - 1]}{p_int}{obs_wt}")
+                    seq_chars[p_int - 1] = obs_wt
+        target_seq = "".join(seq_chars)
+
     short_desc = (
         cfg.assay.description
         or f"{gene} ({cfg.assay.construct_tag or 'tagged'}) {cfg.assay.assay_type} ({cfg.assay.condition}) in {cfg.assay.cell_line} cells."
@@ -261,10 +278,10 @@ def export_mavedb_bundle(
         "category": "protein_coding",
         "externalIdentifiers": ext_ids,
     }
-    if canonical_seq:
+    if target_seq:
         target_gene["targetSequence"] = {
             "sequenceType": "protein",
-            "sequence": canonical_seq,
+            "sequence": target_seq,
             "taxonomy": {"code": 9606},
         }
 
@@ -295,6 +312,7 @@ def export_mavedb_bundle(
             "kept_replicates": audit.get("kept_replicates", []),
             "excluded_replicates": audit.get("excluded_replicates", []),
             "n_variants_exported": int(len(scores_out)),
+            "construct_vs_canonical_diffs": construct_diffs,
         },
     }
     if contributors:
@@ -315,6 +333,7 @@ def export_mavedb_bundle(
         "deposition_payload": str(payload_path),
         "n_variants_exported": int(len(scores_out)),
         "n_variants_skipped": skipped_n,
+        "construct_vs_canonical_diffs": construct_diffs,
     }
 
 
@@ -336,6 +355,17 @@ def _resolve_mavedb_api_key(api_key: str | None = None) -> str:
                 if val:
                     return val
     return ""
+
+
+def _raise_for_status_with_body(resp: Any) -> None:
+    """Raise RuntimeError with server response body on HTTP errors for clear diagnostics."""
+    try:
+        resp.raise_for_status()
+    except Exception as exc:
+        body = (getattr(resp, "text", "") or "").strip()
+        if body:
+            raise RuntimeError(f"{exc} | server response: {body[:500]}") from exc
+        raise
 
 
 def _mavedb_headers(api_key: str | None) -> dict[str, str]:
@@ -448,7 +478,7 @@ def upload_mavedb_draft(
         ss_update.pop("experimentUrn", None)
         ss_update["licenseId"] = lic_id
         r_put = sess.put(f"{api}/score-sets/{target_ss_urn}", json=ss_update, headers=headers, timeout=60)
-        r_put.raise_for_status()
+        _raise_for_status_with_body(r_put)
         ss_urn = target_ss_urn
         replaced_existing = True
     else:
@@ -456,7 +486,7 @@ def upload_mavedb_draft(
         exp_urn = experiment_urn.strip()
         if not exp_urn:
             r_exp = sess.post(f"{api}/experiments/", json=payloads["experiment"], headers=headers, timeout=60)
-            r_exp.raise_for_status()
+            _raise_for_status_with_body(r_exp)
             exp_urn = str(r_exp.json()["urn"])
 
         # 2. Create PRIVATE draft Score Set
@@ -464,38 +494,33 @@ def upload_mavedb_draft(
         ss_payload["experimentUrn"] = exp_urn
         ss_payload["licenseId"] = lic_id
         r_ss = sess.post(f"{api}/score-sets/", json=ss_payload, headers=headers, timeout=60)
-        r_ss.raise_for_status()
+        _raise_for_status_with_body(r_ss)
         ss_obj = r_ss.json()
         ss_urn = str(ss_obj["urn"])
 
-    # 3. Upload scores.csv (and optional counts.csv + metadata JSONs)
+    # 3. Upload scores.csv (and optional counts.csv) with column metadata as multipart form JSON strings
     files: list[tuple[str, tuple[str, bytes, str]]] = [
         ("scores_file", ("scores.csv", Path(bundle["scores_csv"]).read_bytes(), "text/csv")),
-        (
-            "score_columns_metadata",
-            (
-                "score_columns_metadata.json",
-                Path(bundle["score_columns_metadata"]).read_bytes(),
-                "application/json",
-            ),
-        ),
     ]
+    form_data: dict[str, str] = {}
+    score_meta_txt = Path(bundle["score_columns_metadata"]).read_text(encoding="utf-8")
+    if json.loads(score_meta_txt):
+        form_data["score_columns_metadata"] = score_meta_txt
     if bundle.get("counts_csv") and Path(bundle["counts_csv"]).exists():
         files.append(("counts_file", ("counts.csv", Path(bundle["counts_csv"]).read_bytes(), "text/csv")))
         if bundle.get("count_columns_metadata") and Path(bundle["count_columns_metadata"]).exists():
-            files.append(
-                (
-                    "count_columns_metadata",
-                    (
-                        "count_columns_metadata.json",
-                        Path(bundle["count_columns_metadata"]).read_bytes(),
-                        "application/json",
-                    ),
-                )
-            )
+            count_meta_txt = Path(bundle["count_columns_metadata"]).read_text(encoding="utf-8")
+            if json.loads(count_meta_txt):
+                form_data["count_columns_metadata"] = count_meta_txt
 
-    r_up = sess.post(f"{api}/score-sets/{ss_urn}/variants/data", files=files, headers=headers, timeout=180)
-    r_up.raise_for_status()
+    r_up = sess.post(
+        f"{api}/score-sets/{ss_urn}/variants/data",
+        files=files,
+        data=form_data,
+        headers=headers,
+        timeout=180,
+    )
+    _raise_for_status_with_body(r_up)
     up_obj = r_up.json()
 
     # 4. Optional bounded polling for async processing/mapping completion
@@ -507,12 +532,14 @@ def upload_mavedb_draft(
                 up_obj = r_st.json()
                 p_st = str(up_obj.get("processingState") or "").lower()
                 m_st = str(up_obj.get("mappingState") or "").lower()
-                if p_st in {"succeeded", "completed", "failed", "error"} and m_st in {
+                if p_st in {"failed", "error"}:
+                    break
+                if p_st in {"success", "succeeded", "completed"} and m_st in {
+                    "success",
                     "succeeded",
                     "completed",
                     "failed",
                     "error",
-                    "",
                 }:
                     break
             time.sleep(5.0)
