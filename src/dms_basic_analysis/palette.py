@@ -86,14 +86,15 @@ WT_WHITE = "#FAF9FA"
 # Full continuous ramp (25 stops with crisp near-white WT center; missing data uses #E0E0E0)
 FOWLER_SCORE_STOPS: list[str] = SCORE_RAMP_NEG + [WT_WHITE] + SCORE_RAMP_POS
 
-# Cohesive cluster palette drawn directly from the Fowler Lab blue -> gray -> rose/wine ramp
+# Distinct categorical cluster palette (orthogonal to the blue-white-wine score ramp)
+# Ordered for high contrast, colorblind legibility, white-label readability, and visibility on gray 3D ribbons
 CLUSTER_PALETTE_BY_K: dict[int, list[str]] = {
-    3: ["#1D7AAB", "#A0A0A0", "#943744"],
-    4: ["#176082", "#63A1C4", "#CA7682", "#671B28"],
-    5: ["#1D7AAB", "#7AB5D1", "#D68F99", "#A84957", "#520F1C"],
-    6: ["#176082", "#4B91A6", "#99C8DC", "#E6B1B8", "#B85C6B", "#520F1C"],
-    7: ["#176082", "#4B91A6", "#7AB5D1", "#A0A0A0", "#D68F99", "#943744", "#3A060D"],
-    8: ["#176082", "#1D7AAB", "#63A1C4", "#99C8DC", "#E6B1B8", "#CA7682", "#943744", "#520F1C"],
+    3: ["#1A936F", "#E08E1B", "#7353BA"],
+    4: ["#1A936F", "#E08E1B", "#7353BA", "#C23B8A"],
+    5: ["#1A936F", "#739E2B", "#E08E1B", "#7353BA", "#C23B8A"],
+    6: ["#1A936F", "#739E2B", "#E08E1B", "#C95B2B", "#7353BA", "#C23B8A"],
+    7: ["#1A936F", "#3E7C88", "#739E2B", "#E08E1B", "#C95B2B", "#7353BA", "#C23B8A"],
+    8: ["#1A936F", "#3E7C88", "#739E2B", "#E08E1B", "#C95B2B", "#7353BA", "#C23B8A", "#6E5A4F"],
 }
 
 # Domain palette derived from the Fowler Lab palette
