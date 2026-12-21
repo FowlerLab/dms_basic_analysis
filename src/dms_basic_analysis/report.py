@@ -379,7 +379,7 @@ def generate_report(
             f"P/LP and B/LB controls separate with AUROC = **{_fmt_num(cv.get('auroc_plp_vs_blb'))}** (AUROC vs. synonymous = {_fmt_num(cv.get('auroc_plp_vs_syn'))}, "
             f"Mann–Whitney *p* = {_fmt_p(cv.get('mwu_p_plp_vs_blb'))}, sensitivity = {_fmt_num(100*(cv.get('sensitivity_at_syn_cutoff') or 0), 1, '%') if cv.get('sensitivity_at_syn_cutoff') is not None else '—'}, "
             f"specificity = {_fmt_num(100*(cv.get('specificity_at_syn_cutoff') or 0), 1, '%') if cv.get('specificity_at_syn_cutoff') is not None else '—'}, "
-            f"OddsPath = {_fmt_num(cv.get('oddspath_pathogenic'), 2)}; [Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/); **Figure 6**, **Table 6**). "
+            f"OddsPath = {_fmt_num(cv.get('oddspath_pathogenic'), 2)}; [Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/); **Figure 6**, **[Table S1](#table-s1)**). "
             f"Within the higher-confidence ≥2★ subset ({c2.get('P/LP', 0)} P/LP, {c2.get('B/LB', 0)} B/LB, {c2.get('VUS', 0)} VUS), separation remains consistent (AUROC = {_fmt_num(cv.get('ge_2star_auroc_plp_vs_blb'))}, Mann–Whitney *p* = {_fmt_p(cv.get('ge_2star_mwu_p'))})."
         )
         md.append("")
@@ -409,11 +409,11 @@ def generate_report(
     md.append(
         _md_img(
             "03_class_clinvar_histogram",
-            f"Figure 6. {gene} assay score distributions by variant class with SpliceAI-filtered ClinVar ≥{min_st}★ missense P/LP (muted rose / blush pink dashed lines) and B/LB (steel blue / sky blue dashed lines) overlaid on the missense distribution.",
+            f"Figure 6. {gene} assay score distributions by variant class with SpliceAI-filtered ClinVar ≥{min_st}★ missense P/LP (muted rose / blush pink dashed lines) and B/LB (steel blue / sky blue dashed lines) overlaid on the missense distribution, alongside ClinVar class distributions and ROC curve (P/LP vs. B/LB) comparing assay scores against AlphaMissense and REVEL.",
         )
     )
 
-    # Table of scored ClinVar >=min_stars P/LP and B/LB missense variants (SpliceAI-filtered) with clickable ClinVar IDs!
+    # Prepare full scored ClinVar >=min_stars P/LP and B/LB table for Supplementary Table S1 at bottom of report
     mis = clean_df[clean_df["variant_category"] == "missense"].copy()
     pass_sa = mis["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in mis.columns else pd.Series(True, index=mis.index)
     cv_ctrl = mis[
@@ -421,30 +421,6 @@ def generate_report(
         & pass_sa
         & (mis["clinvar_class"].isin(["P/LP", "B/LB"]))
     ].sort_values(["clinvar_class", "clinvar_stars", "score_clean"], ascending=[False, False, False])
-    if not cv_ctrl.empty:
-        md.extend(
-            [
-                f"**Table 6. Scored ClinVar ≥{min_st}★ missense controls passing SpliceAI ≤ {sa_cut:.2f} (all P/LP and up to 15 B/LB shown).**",
-                "",
-                "| Variant | ClinVar Classification | Stars | ClinVar Record | Domain | Score | Assay Call | SpliceAI DS_max | AlphaMissense | REVEL | gnomAD AF |",
-                "| :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
-            ]
-        )
-        plp_show = cv_ctrl[cv_ctrl["clinvar_class"] == "P/LP"]
-        blb_show = cv_ctrl[cv_ctrl["clinvar_class"] == "B/LB"].head(15)
-        for r in pd.concat([plp_show, blb_show]).itertuples(index=False):
-            cid_s = str(getattr(r, "clinvar_id", "") or "").replace(".0", "")
-            cv_url = f"[{cid_s}](https://www.ncbi.nlm.nih.gov/clinvar/variation/{cid_s}/)" if cid_s and cid_s != "nan" else "—"
-            af_v = getattr(r, "gnomad_af", 0.0)
-            af_s = f"{af_v:.2e}" if (af_v and af_v > 0) else "0"
-            sa_v = getattr(r, "clinvar_spliceai_ds_max", None)
-            exact_sig = str(getattr(r, "clinvar_sig_exact", r.clinvar_class))
-            md.append(
-                f"| `{r.variant}` | **{exact_sig}** | {int(r.clinvar_stars)}★ | {cv_url} | {getattr(r, 'domain', '—')} | "
-                f"**{_fmt_num(r.score_clean)}** | {getattr(r, 'classification_clean', '—')} | {_fmt_num(sa_v, 2)} | "
-                f"{_fmt_num(getattr(r, 'am_pathogenicity', None))} | {_fmt_num(getattr(r, 'revel_score', None))} | {af_s} |"
-            )
-        md.append("")
 
     # gnomAD subsection
     c_gn = gn.get("constraint") or {}
@@ -458,13 +434,13 @@ def generate_report(
             f"LOEUF = **{_fmt_num(c_gn.get('oe_lof_upper'), 3)}**, and missense Z = **{_fmt_num(c_gn.get('mis_z'), 2)}** (observed/expected missense ratio = {_fmt_num(c_gn.get('oe_mis'), 3)}). "
             f"Of {gn.get('n_missense_scored', 0):,} scored missense variants, **{gn.get('n_observed_in_gnomad', 0):,}** ({_fmt_num(100*(gn.get('frac_observed_in_gnomad') or 0), 1, '%')}) are present in gnomAD v4, "
             f"with observed variants clustering closer to wild type (median {_fmt_num(gn.get('observed_median_score'))}) than absent variants (median {_fmt_num(gn.get('absent_median_score'))}; "
-            f"Mann–Whitney *p* = {_fmt_p(gn.get('mwu_p_observed_vs_absent'))}; score vs. log10 allele frequency Spearman *ρ* = {_fmt_num(gn.get('spearman_score_vs_log10_af'))}; **Table 7**, **Figure 7**)."
+            f"Mann–Whitney *p* = {_fmt_p(gn.get('mwu_p_observed_vs_absent'))}; score vs. log10 allele frequency Spearman *ρ* = {_fmt_num(gn.get('spearman_score_vs_log10_af'))}; **Table 6**, **Figure 7**)."
         )
         md.append("")
     if gn.get("tier_summary"):
         md.extend(
             [
-                f"**Table 7. {gene} missense variant scores stratified by gnomAD v4 allele-frequency tier.**",
+                f"**Table 6. {gene} missense variant scores stratified by gnomAD v4 allele-frequency tier.**",
                 "",
                 "| gnomAD v4 AF Tier | Scored Missense | Median Score | % Low Score |",
                 "| :--- | :---: | :---: | :---: |",
@@ -495,12 +471,12 @@ def generate_report(
             f"To assess concordance with computational pathogenicity models and identify functional sites outside the dynamic range of this assay, we compared clean {gene} scores against "
             f"[AlphaMissense](https://pubmed.ncbi.nlm.nih.gov/37733863/) (n = {am_s.get('n', 0):,}; Spearman *ρ* = **{_fmt_num(am_s.get('spearman_rho'))}**, Pearson *r* = {_fmt_num(am_s.get('pearson_r'))}) "
             f"and [REVEL](https://pubmed.ncbi.nlm.nih.gov/27666373/) (n = {rev_s.get('n', 0):,} SNV-accessible variants; Spearman *ρ* = **{_fmt_num(rev_s.get('spearman_rho'))}**, Pearson *r* = {_fmt_num(rev_s.get('pearson_r'))}; "
-            f"direct AlphaMissense vs. REVEL Spearman *ρ* = **{_fmt_num(vep.get('alphamissense_vs_revel_spearman'))}**; **Table 8**, **Figure 8**)."
+            f"direct AlphaMissense vs. REVEL Spearman *ρ* = **{_fmt_num(vep.get('alphamissense_vs_revel_spearman'))}**; **Table 7**, **Figure 8**)."
         )
         md.append("")
     md.extend(
         [
-            f"**Table 8. Correlation and quadrant concordance between {gene} assay scores and computational variant effect predictors (AlphaMissense vs. REVEL Spearman *ρ* = {_fmt_num(vep.get('alphamissense_vs_revel_spearman'))}, n = {vep.get('n_both_am_and_revel', 0):,}).**",
+            f"**Table 7. Correlation and quadrant concordance between {gene} assay scores and computational variant effect predictors (AlphaMissense vs. REVEL Spearman *ρ* = {_fmt_num(vep.get('alphamissense_vs_revel_spearman'))}, n = {vep.get('n_both_am_and_revel', 0):,}).**",
             "",
             "| Predictor | Scored Missense Matched | Spearman *ρ* | Pearson *r* | Concordant LoF (Low Score + High VEP) | High VEP + Non-Low Score | Concordant Benign | Low Score + Low VEP |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -526,6 +502,36 @@ def generate_report(
         md.extend(["## 8. References", ""])
         for idx, ref in enumerate(refs, start=1):
             md.append(f"{idx}. {ref}")
+        md.append("")
+
+    # ---------------- Supplementary Table S1 (Long ClinVar control variant table at bottom) ----------------
+    if not cv_ctrl.empty:
+        plp_show = cv_ctrl[cv_ctrl["clinvar_class"] == "P/LP"]
+        blb_show = cv_ctrl[cv_ctrl["clinvar_class"] == "B/LB"]
+        md.extend(
+            [
+                "## Supplementary Table",
+                "",
+                "### Table S1",
+                "",
+                f"**Table S1. All scored ClinVar ≥{min_st}★ missense controls for {gene} passing SpliceAI ≤ {sa_cut:.2f} (n = {len(plp_show)} P/LP and n = {len(blb_show)} B/LB).**",
+                "",
+                "| Variant | ClinVar Classification | Stars | ClinVar Record | Domain | Score | Assay Call | SpliceAI DS_max | AlphaMissense | REVEL | gnomAD AF |",
+                "| :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for r in pd.concat([plp_show, blb_show]).itertuples(index=False):
+            cid_s = str(getattr(r, "clinvar_id", "") or "").replace(".0", "")
+            cv_url = f"[{cid_s}](https://www.ncbi.nlm.nih.gov/clinvar/variation/{cid_s}/)" if cid_s and cid_s != "nan" else "—"
+            af_v = getattr(r, "gnomad_af", 0.0)
+            af_s = f"{af_v:.2e}" if (af_v and af_v > 0) else "0"
+            sa_v = getattr(r, "clinvar_spliceai_ds_max", None)
+            exact_sig = str(getattr(r, "clinvar_sig_exact", r.clinvar_class))
+            md.append(
+                f"| `{r.variant}` | **{exact_sig}** | {int(r.clinvar_stars)}★ | {cv_url} | {getattr(r, 'domain', '—')} | "
+                f"**{_fmt_num(r.score_clean)}** | {getattr(r, 'classification_clean', '—')} | {_fmt_num(sa_v, 2)} | "
+                f"{_fmt_num(getattr(r, 'am_pathogenicity', None))} | {_fmt_num(getattr(r, 'revel_score', None))} | {af_s} |"
+            )
         md.append("")
 
     md_path = layout.report / f"{gene}_variant_effect_map_report.md"
@@ -931,10 +937,12 @@ def _md_to_simple_html(
 
         if ln.startswith("### "):
             _close_lists()
-            out.append(f"<h3>{_inline(ln[4:])}</h3>")
+            slug = re.sub(r"[^a-z0-9]+", "-", re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", ln[4:]).lower()).strip("-")
+            out.append(f'<h3 id="{slug}">{_inline(ln[4:])}</h3>')
         elif ln.startswith("## "):
             _close_lists()
-            out.append(f"<h2>{_inline(ln[3:])}</h2>")
+            slug = re.sub(r"[^a-z0-9]+", "-", re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", ln[3:]).lower()).strip("-")
+            out.append(f'<h2 id="{slug}">{_inline(ln[3:])}</h2>')
         elif ln.startswith("# "):
             _close_lists()
             out.append(f"<h1>{_inline(ln[2:])}</h1>")

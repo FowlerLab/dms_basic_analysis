@@ -614,14 +614,20 @@ def plot_class_and_clinvar_histogram(
     blb_df = cv_hi[cv_hi["clinvar_class"] == "B/LB"].dropna(subset=["score_clean"]).sort_values("score_clean")
 
     n_cls = len(active_classes)
-    heights = [1.55 if cat == "missense" else 0.95 for cat, _, _, _ in active_classes] + [1.35]
-    fig, axes = plt.subplots(
-        n_cls + 1,
-        1,
-        figsize=(11.4, 1.55 * n_cls + 2.9),
-        sharex=True,
-        gridspec_kw={"height_ratios": heights, "hspace": 0.14},
-    )
+    fig = plt.figure(figsize=(11.8, 1.48 * n_cls + 4.1))
+    outer_gs = fig.add_gridspec(2, 1, height_ratios=[1.05 * n_cls + 0.55, 2.55], hspace=0.20)
+    top_heights = [1.55 if cat == "missense" else 0.95 for cat, _, _, _ in active_classes]
+    top_gs = outer_gs[0].subgridspec(n_cls, 1, height_ratios=top_heights, hspace=0.14)
+    bot_gs = outer_gs[1].subgridspec(1, 2, width_ratios=[1.55, 1.0], wspace=0.22)
+
+    axes = []
+    for idx in range(n_cls):
+        ax = fig.add_subplot(top_gs[idx, 0], sharex=axes[0] if axes else None)
+        if idx < n_cls - 1:
+            plt.setp(ax.get_xticklabels(), visible=False)
+        axes.append(ax)
+    ax_bot = fig.add_subplot(bot_gs[0, 0])
+    ax_roc = fig.add_subplot(bot_gs[0, 1])
 
     lo_c = syn_thresholds["lower_cutoff"] if syn_thresholds else None
     hi_c = syn_thresholds["upper_cutoff"] if syn_thresholds else None
@@ -719,8 +725,7 @@ def plot_class_and_clinvar_histogram(
             if handles:
                 ax.legend(handles=handles, loc="center right", frameon=True, fontsize=7.4)
 
-    # Bottom panel: ClinVar >=min_stars strip + boxplot (each dot colored by exact P/LP/B/LB/VUS; mixed boxes P=#CA7682, B=#1D7AAB)
-    ax_bot = axes[-1]
+    # Bottom-left panel: ClinVar >=min_stars strip + boxplot (each dot colored by exact P/LP/B/LB/VUS; mixed boxes P=#CA7682, B=#1D7AAB)
     if lo_c is not None and hi_c is not None:
         ax_bot.axvspan(lo_c, hi_c, color=NEUTRAL_GRAY, alpha=0.35, zorder=0)
         ax_bot.axvline(lo_c, color="#4B91A6", ls="--", lw=0.85, alpha=0.8)
@@ -775,15 +780,12 @@ def plot_class_and_clinvar_histogram(
     ax_bot.set_ylim(-0.6, len(groups) - 0.4)
     ax_bot.set_xlim(x_lo, x_hi)
     ax_bot.set_xlabel("Clean abundance score (shaded gray = synonymous 2.5–97.5% interval)")
+    ax_bot.set_title(f"ClinVar ≥{min_stars}★ Missense Score Distributions", fontsize=9.8, fontweight="bold")
 
     sa_cut = clinvar_stats.get("max_spliceai_cutoff", 0.20)
     lines = [f"Filter: missense, ≥{min_stars}★, SpliceAI ≤ {sa_cut:.2f}"]
-    if clinvar_stats.get("auroc_plp_vs_blb") is not None:
-        lines.append(f"AUROC (P/LP vs B/LB): {clinvar_stats['auroc_plp_vs_blb']:.3f}")
-    elif clinvar_stats.get("auroc_plp_vs_syn") is not None:
-        lines.append(f"AUROC (P/LP vs Syn): {clinvar_stats['auroc_plp_vs_syn']:.3f}")
     if clinvar_stats.get("mwu_p_plp_vs_blb") is not None:
-        lines.append(f"MWU p: {clinvar_stats['mwu_p_plp_vs_blb']:.2e}")
+        lines.append(f"MWU p (P/LP vs B/LB): {clinvar_stats['mwu_p_plp_vs_blb']:.2e}")
     if clinvar_stats.get("oddspath_pathogenic") is not None:
         lines.append(f"OddsPath (Path): {clinvar_stats['oddspath_pathogenic']:.2f}")
     if clinvar_stats.get("effect_direction") == "high" and clinvar_stats.get("vus_high_fraction") is not None:
@@ -797,15 +799,95 @@ def plot_class_and_clinvar_histogram(
         transform=ax_bot.transAxes,
         ha="right",
         va="top",
-        fontsize=8.1,
-        bbox=dict(boxstyle="round,pad=0.35", fc="white", ec=NEUTRAL_GRAY, alpha=0.92),
+        fontsize=7.9,
+        bbox=dict(boxstyle="round,pad=0.32", fc="white", ec=NEUTRAL_GRAY, alpha=0.92),
     )
 
-    fig.suptitle(
-        f"{gene} — Assay Distributions by Variant Class & ClinVar ≥{min_stars}★ Missense (SpliceAI ≤ {sa_cut:.2f})",
-        fontsize=12.2,
+    # Bottom-right panel: ROC Curve (ClinVar >=min_stars P/LP vs B/LB)
+    from sklearn.metrics import roc_auc_score, roc_curve
+
+    ax_roc.plot([0, 1], [0, 1], color="#A0A0A0", ls="--", lw=1.0, zorder=1)
+    if len(plp_df) >= 2 and len(blb_df) >= 2:
+        ctrl_df = pd.concat([plp_df, blb_df], ignore_index=True)
+        y_true = (ctrl_df["clinvar_class"] == "P/LP").astype(int).to_numpy()
+        eff_dir = clinvar_stats.get("effect_direction", "low")
+        raw_sc = pd.to_numeric(ctrl_df["score_clean"], errors="coerce").to_numpy(dtype=float)
+        assay_pred = raw_sc if eff_dir == "high" else -raw_sc
+        fpr, tpr, _ = roc_curve(y_true, assay_pred)
+        auc_val = float(roc_auc_score(y_true, assay_pred))
+        ax_roc.fill_between(fpr, tpr, alpha=0.12, color="#E6B1B8", zorder=2)
+        ax_roc.plot(
+            fpr,
+            tpr,
+            color="#CA7682",
+            lw=2.3,
+            label=f"{gene} assay (AUC = {auc_val:.3f})",
+            zorder=4,
+        )
+        # Mark empirical synonymous threshold operating point if available
+        sens_op = clinvar_stats.get("sensitivity_at_syn_cutoff")
+        spec_op = clinvar_stats.get("specificity_at_syn_cutoff")
+        if sens_op is not None and spec_op is not None:
+            cut_lbl = "Syn 97.5% cutoff" if eff_dir == "high" else "Syn 2.5% cutoff"
+            ax_roc.scatter(
+                [1.0 - float(spec_op)],
+                [float(sens_op)],
+                s=46,
+                color="#7F2936",
+                edgecolors="white",
+                linewidths=0.9,
+                zorder=5,
+                label=f"{cut_lbl} (Sens {100*sens_op:.0f}%, Spec {100*spec_op:.0f}%)",
+            )
+        # Overlay AlphaMissense and REVEL ROC curves on the exact same ClinVar controls when available
+        for vep_col, vep_lbl, vep_col_hex, vep_ls in [
+            ("am_pathogenicity", "AlphaMissense", "#1D7AAB", "--"),
+            ("revel_score", "REVEL", "#4B91A6", ":"),
+        ]:
+            if vep_col in ctrl_df.columns:
+                sub_v = ctrl_df[["clinvar_class", vep_col]].dropna()
+                yv = (sub_v["clinvar_class"] == "P/LP").astype(int).to_numpy()
+                if int(yv.sum()) >= 2 and int((1 - yv).sum()) >= 2:
+                    pv = pd.to_numeric(sub_v[vep_col], errors="coerce").to_numpy(dtype=float)
+                    fpr_v, tpr_v, _ = roc_curve(yv, pv)
+                    auc_v = float(roc_auc_score(yv, pv))
+                    ax_roc.plot(
+                        fpr_v,
+                        tpr_v,
+                        color=vep_col_hex,
+                        ls=vep_ls,
+                        lw=1.6,
+                        alpha=0.9,
+                        label=f"{vep_lbl} (AUC = {auc_v:.3f})",
+                        zorder=3,
+                    )
+        ax_roc.legend(loc="lower right", frameon=True, fontsize=7.4)
+    else:
+        ax_roc.text(
+            0.5,
+            0.5,
+            f"Insufficient ≥{min_stars}★ controls\nfor ROC (P/LP={len(plp_df)}, B/LB={len(blb_df)})",
+            ha="center",
+            va="center",
+            fontsize=8.5,
+            color="#475569",
+        )
+    ax_roc.set_xlim(-0.02, 1.02)
+    ax_roc.set_ylim(-0.02, 1.04)
+    ax_roc.set_xlabel("False Positive Rate (1 − Specificity)")
+    ax_roc.set_ylabel("True Positive Rate (Sensitivity)")
+    ax_roc.set_title(
+        f"ROC Curve: P/LP (n={len(plp_df)}) vs B/LB (n={len(blb_df)})",
+        fontsize=9.8,
         fontweight="bold",
-        y=0.994,
+    )
+    ax_roc.grid(True, ls=":", lw=0.5, color=NEUTRAL_GRAY, alpha=0.8)
+
+    fig.suptitle(
+        f"{gene} — Assay Distributions by Variant Class, ClinVar ≥{min_stars}★ Controls & ROC Curve (SpliceAI ≤ {sa_cut:.2f})",
+        fontsize=12.0,
+        fontweight="bold",
+        y=0.993,
     )
     res = _save_fig(fig, out_dir / "03_class_clinvar_histogram")
     plt.close(fig)
