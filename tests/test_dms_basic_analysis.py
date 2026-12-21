@@ -11,6 +11,7 @@ import pandas as pd
 from dms_basic_analysis.annotate import (
     classify_clinvar_exact,
     classify_clinvar_significance,
+    classify_oddspath_evidence,
     compute_clinvar_metrics,
     compute_gnomad_metrics,
     compute_vep_metrics,
@@ -277,12 +278,20 @@ def test_clinvar_gnomad_vep_parsers_and_metrics() -> None:
         }
     )
 
-    cv = compute_clinvar_metrics(df, min_stars=1, max_spliceai=0.20, low_cutoff=0.75)
+    cv = compute_clinvar_metrics(df, min_stars=1, max_spliceai=0.20, low_cutoff=0.75, high_cutoff=1.30)
     assert cv["n_plp"] == 5  # 1 excluded by SpliceAI > 0.20
     assert cv["n_excluded_spliceai"] == 1
     assert cv["n_blb"] == 6
     assert cv["auroc_plp_vs_blb"] == 1.0
     assert cv["oddspath_pathogenic"] is not None and cv["oddspath_pathogenic"] > 4.0
+    assert cv["oddspath_benign"] is not None and cv["oddspath_benign"] < 0.48
+    assert cv["oddspath_ps3_strength"] in {"PS3_Moderate", "PS3_Strong"}
+    assert cv["oddspath_bs3_strength"] in {"BS3_Supporting", "BS3_Moderate", "BS3_Strong"}
+    assert "low_tail" in cv["oddspath_by_direction"] and "high_tail" in cv["oddspath_by_direction"]
+    assert classify_oddspath_evidence(20.0, benign=False) == "PS3_Strong"
+    assert classify_oddspath_evidence(7.1, benign=False) == "PS3_Moderate"
+    assert classify_oddspath_evidence(0.18, benign=True) == "BS3_Moderate"
+    assert classify_oddspath_evidence(0.04, benign=True) == "BS3_Strong"
     assert cv["counts_ge_2star"]["P/LP"] == 2
     assert cv["counts_ge_2star"]["B/LB"] == 2
 

@@ -379,7 +379,8 @@ def generate_report(
             f"P/LP and B/LB controls separate with AUROC = **{_fmt_num(cv.get('auroc_plp_vs_blb'))}** (AUROC vs. synonymous = {_fmt_num(cv.get('auroc_plp_vs_syn'))}, "
             f"Mann–Whitney *p* = {_fmt_p(cv.get('mwu_p_plp_vs_blb'))}, sensitivity = {_fmt_num(100*(cv.get('sensitivity_at_syn_cutoff') or 0), 1, '%') if cv.get('sensitivity_at_syn_cutoff') is not None else '—'}, "
             f"specificity = {_fmt_num(100*(cv.get('specificity_at_syn_cutoff') or 0), 1, '%') if cv.get('specificity_at_syn_cutoff') is not None else '—'}, "
-            f"OddsPath = {_fmt_num(cv.get('oddspath_pathogenic'), 2)}; [Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/); **Figure 6**, **[Table S1](#table-s1)**). "
+            f"OddsPath (PS3) = {_fmt_num(cv.get('oddspath_pathogenic'), 2)} ({cv.get('oddspath_ps3_strength', '—')}), "
+            f"OddsPath (BS3) = {_fmt_num(cv.get('oddspath_benign'), 2)} ({cv.get('oddspath_bs3_strength', '—')}); [Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/); **Figure 6**, **[Table S1](#table-s1)**). "
             f"Within the higher-confidence ≥2★ subset ({c2.get('P/LP', 0)} P/LP, {c2.get('B/LB', 0)} B/LB, {c2.get('VUS', 0)} VUS), separation remains consistent (AUROC = {_fmt_num(cv.get('ge_2star_auroc_plp_vs_blb'))}, Mann–Whitney *p* = {_fmt_p(cv.get('ge_2star_mwu_p'))})."
         )
         md.append("")
@@ -409,7 +410,7 @@ def generate_report(
     md.append(
         _md_img(
             "03_class_clinvar_histogram",
-            f"Figure 6. {gene} assay score distributions by variant class with SpliceAI-filtered ClinVar ≥{min_st}★ missense P/LP (muted rose / blush pink dashed lines) and B/LB (steel blue / sky blue dashed lines) overlaid on the missense distribution, alongside ClinVar class distributions and ROC curve (P/LP vs. B/LB) comparing assay scores against AlphaMissense and REVEL.",
+            f"Figure 6. {gene} assay score distributions by variant class with SpliceAI-filtered ClinVar ≥{min_st}★ missense P/LP (muted rose / blush pink dashed lines) and B/LB (steel blue / sky blue dashed lines) overlaid on the missense distribution, ClinVar class distributions, ROC curve (P/LP vs. B/LB) comparing assay scores against AlphaMissense and REVEL, and bidirectional ACMG/AMP OddsPath calibration (BS3 benignity vs. PS3 pathogenicity across both high-score and low-score synonymous cutoffs).",
         )
     )
 

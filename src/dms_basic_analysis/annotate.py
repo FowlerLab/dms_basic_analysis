@@ -1068,6 +1068,97 @@ def fetch_canonical_pdbs(
 # ---------------------------------------------------------------------------
 
 
+def classify_oddspath_evidence(val: float | None, *, benign: bool = False) -> str:
+    """Map Brnich et al. (2019) OddsPath value to ACMG/AMP PS3 or BS3 evidence strength."""
+    if val is None or not np.isfinite(val):
+        return "N/A"
+    if benign:
+        if val < 0.053:
+            return "BS3_Strong"
+        if val < 0.23:
+            return "BS3_Moderate"
+        if val < 0.48:
+            return "BS3_Supporting"
+        return "Indeterminate"
+    if val > 18.7:
+        return "PS3_Strong"
+    if val > 4.3:
+        return "PS3_Moderate"
+    if val > 2.08:
+        return "PS3_Supporting"
+    return "Indeterminate"
+
+
+def _calc_oddspath_for_tail(
+    plp: pd.Series,
+    blb: pd.Series,
+    *,
+    cutoff: float | None,
+    tail: str,
+) -> dict[str, Any]:
+    """Compute Brnich et al. (2019) OddsPath for both Abnormal (PS3) and Normal (BS3) at a given tail cutoff."""
+    if cutoff is None or len(plp) < 1 or len(blb) < 1:
+        return {
+            "cutoff": cutoff,
+            "n_plp_abn": 0,
+            "n_blb_abn": 0,
+            "n_plp_norm": int(len(plp)),
+            "n_blb_norm": int(len(blb)),
+            "sensitivity": None,
+            "specificity": None,
+            "oddspath_ps3": None,
+            "ps3_strength": "N/A",
+            "oddspath_bs3": None,
+            "bs3_strength": "N/A",
+        }
+    plp_abn = int((plp > cutoff).sum()) if tail == "high" else int((plp < cutoff).sum())
+    blb_abn = int((blb > cutoff).sum()) if tail == "high" else int((blb < cutoff).sum())
+    plp_norm = len(plp) - plp_abn
+    blb_norm = len(blb) - blb_abn
+    sens = round(plp_abn / len(plp), 4)
+    spec = round(blb_norm / len(blb), 4)
+    n_tot = len(plp) + len(blb)
+    p1 = len(plp) / n_tot
+
+    op_ps3: float | None = None
+    n_abn = plp_abn + blb_abn
+    if n_abn > 0:
+        if blb_abn == 0:
+            p2_abn = plp_abn / (n_abn + 1)
+        elif plp_abn == 0:
+            p2_abn = 1.0 / (n_abn + 1)
+        else:
+            p2_abn = plp_abn / n_abn
+        if 0 < p2_abn < 1:
+            op_ps3 = round((p2_abn * (1.0 - p1)) / ((1.0 - p2_abn) * p1), 3)
+
+    op_bs3: float | None = None
+    n_norm = plp_norm + blb_norm
+    if n_norm > 0:
+        if plp_norm == 0:
+            p2_norm = 1.0 / (n_norm + 1)
+        elif blb_norm == 0:
+            p2_norm = plp_norm / (n_norm + 1)
+        else:
+            p2_norm = plp_norm / n_norm
+        if 0 < p2_norm < 1:
+            op_bs3 = round((p2_norm * (1.0 - p1)) / ((1.0 - p2_norm) * p1), 3)
+
+    return {
+        "cutoff": round(float(cutoff), 4),
+        "n_plp_abn": plp_abn,
+        "n_blb_abn": blb_abn,
+        "n_plp_norm": plp_norm,
+        "n_blb_norm": blb_norm,
+        "sensitivity": sens,
+        "specificity": spec,
+        "oddspath_ps3": op_ps3,
+        "ps3_strength": classify_oddspath_evidence(op_ps3, benign=False),
+        "oddspath_bs3": op_bs3,
+        "bs3_strength": classify_oddspath_evidence(op_bs3, benign=True),
+    }
+
+
 def compute_clinvar_metrics(
     df: pd.DataFrame,
     *,
@@ -1177,30 +1268,14 @@ def compute_clinvar_metrics(
             m |= vals > high_cutoff
         return m
 
-    oddspath_path: float | None = None
-    oddspath_benign: float | None = None
-    sens: float | None = None
-    spec: float | None = None
-    if len(plp) >= 1 and (low_cutoff is not None or high_cutoff is not None):
-        plp_abn = int(_is_abn(plp).sum())
-        sens = round(plp_abn / len(plp), 4)
-        if len(blb) >= 1:
-            blb_abn = int(_is_abn(blb).sum())
-            blb_norm = len(blb) - blb_abn
-            plp_norm = len(plp) - plp_abn
-            spec = round(blb_norm / len(blb), 4)
-            n_tot = len(plp) + len(blb)
-            p1 = len(plp) / n_tot
-            n_abn = plp_abn + blb_abn
-            if n_abn > 0:
-                p2_abn = (plp_abn / n_abn) if blb_abn > 0 else (plp_abn / (n_abn + 1))
-                if 0 < p2_abn < 1:
-                    oddspath_path = round((p2_abn * (1 - p1)) / ((1 - p2_abn) * p1), 3)
-            n_norm = plp_norm + blb_norm
-            if n_norm > 0:
-                p2_norm = (plp_norm / n_norm) if plp_norm > 0 else (1 / (n_norm + 1))
-                if 0 < p2_norm < 1:
-                    oddspath_benign = round((p2_norm * (1 - p1)) / ((1 - p2_norm) * p1), 3)
+    op_low = _calc_oddspath_for_tail(plp, blb, cutoff=low_cutoff, tail="low")
+    op_high = _calc_oddspath_for_tail(plp, blb, cutoff=high_cutoff, tail="high")
+    op_primary = op_high if (direction == "high" and high_cutoff is not None) else op_low
+
+    oddspath_path = op_primary["oddspath_ps3"]
+    oddspath_benign = op_primary["oddspath_bs3"]
+    sens = op_primary["sensitivity"]
+    spec = op_primary["specificity"]
 
     vus_low_frac = (
         round(float((vus < low_cutoff).mean()), 4)
@@ -1240,7 +1315,14 @@ def compute_clinvar_metrics(
         "sensitivity_at_syn_cutoff": sens,
         "specificity_at_syn_cutoff": spec,
         "oddspath_pathogenic": oddspath_path,
+        "oddspath_ps3_strength": op_primary["ps3_strength"],
         "oddspath_benign": oddspath_benign,
+        "oddspath_bs3_strength": op_primary["bs3_strength"],
+        "oddspath_by_direction": {
+            "low_tail": op_low,
+            "high_tail": op_high,
+            "primary_tail": "high" if (direction == "high" and high_cutoff is not None) else "low",
+        },
         "vus_low_fraction": vus_low_frac,
         "vus_high_fraction": vus_high_frac,
         "vus_abnormal_fraction": vus_abn_either_frac,

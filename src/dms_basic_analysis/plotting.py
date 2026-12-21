@@ -614,11 +614,11 @@ def plot_class_and_clinvar_histogram(
     blb_df = cv_hi[cv_hi["clinvar_class"] == "B/LB"].dropna(subset=["score_clean"]).sort_values("score_clean")
 
     n_cls = len(active_classes)
-    fig = plt.figure(figsize=(11.8, 1.48 * n_cls + 4.1))
-    outer_gs = fig.add_gridspec(2, 1, height_ratios=[1.05 * n_cls + 0.55, 2.55], hspace=0.20)
+    fig = plt.figure(figsize=(12.0, 1.38 * n_cls + 6.6))
+    outer_gs = fig.add_gridspec(3, 1, height_ratios=[1.02 * n_cls + 0.50, 1.85, 2.55], hspace=0.26)
     top_heights = [1.55 if cat == "missense" else 0.95 for cat, _, _, _ in active_classes]
     top_gs = outer_gs[0].subgridspec(n_cls, 1, height_ratios=top_heights, hspace=0.14)
-    bot_gs = outer_gs[1].subgridspec(1, 2, width_ratios=[1.55, 1.0], wspace=0.22)
+    bot_gs = outer_gs[2].subgridspec(1, 2, width_ratios=[1.0, 1.18], wspace=0.30)
 
     axes = []
     for idx in range(n_cls):
@@ -626,8 +626,9 @@ def plot_class_and_clinvar_histogram(
         if idx < n_cls - 1:
             plt.setp(ax.get_xticklabels(), visible=False)
         axes.append(ax)
-    ax_bot = fig.add_subplot(bot_gs[0, 0])
-    ax_roc = fig.add_subplot(bot_gs[0, 1])
+    ax_bot = fig.add_subplot(outer_gs[1], sharex=axes[0] if axes else None)
+    ax_roc = fig.add_subplot(bot_gs[0, 0])
+    ax_op = fig.add_subplot(bot_gs[0, 1])
 
     lo_c = syn_thresholds["lower_cutoff"] if syn_thresholds else None
     hi_c = syn_thresholds["upper_cutoff"] if syn_thresholds else None
@@ -883,11 +884,136 @@ def plot_class_and_clinvar_histogram(
     )
     ax_roc.grid(True, ls=":", lw=0.5, color=NEUTRAL_GRAY, alpha=0.8)
 
+    # Bottom-right panel: Brnich et al. (2019) ACMG/AMP OddsPath in BOTH directions (BS3 Benign <-> PS3 Pathogenic, Low & High cutoffs)
+    op_dir = clinvar_stats.get("oddspath_by_direction") or {}
+    op_low = op_dir.get("low_tail") or {}
+    op_high = op_dir.get("high_tail") or {}
+    primary_tail = op_dir.get("primary_tail") or clinvar_stats.get("effect_direction", "low")
+
+    x_min_op, x_max_op = 0.015, 65.0
+    ax_op.set_xscale("log")
+    ax_op.set_xlim(x_min_op, x_max_op)
+
+    # Shaded Brnich et al. (2019) evidence-strength bands using Fowler Lab blue (BS3) <-> gray (Indet) <-> rose (PS3)
+    bands = [
+        (x_min_op, 0.053, "#1D7AAB", 0.24, "BS3\nStrong"),
+        (0.053, 0.23, "#63A1C4", 0.20, "BS3\nMod."),
+        (0.23, 0.48, "#B8DCE8", 0.28, "BS3\nSupp."),
+        (0.48, 2.08, "#E0E0E0", 0.30, "Indet."),
+        (2.08, 4.3, "#F0D0D5", 0.36, "PS3\nSupp."),
+        (4.3, 18.7, "#CA7682", 0.24, "PS3\nMod."),
+        (18.7, x_max_op, "#7F2936", 0.22, "PS3\nStrong"),
+    ]
+    for b_lo, b_hi, b_col, b_alpha, b_lbl in bands:
+        ax_op.axvspan(b_lo, b_hi, color=b_col, alpha=b_alpha, zorder=0)
+        b_mid = float(np.sqrt(b_lo * b_hi))
+        ax_op.text(
+            b_mid,
+            4.55,
+            b_lbl,
+            ha="center",
+            va="top",
+            fontsize=6.5,
+            fontweight="bold",
+            color="#334155",
+            zorder=2,
+        )
+    for thr in (0.053, 0.23, 0.48, 2.08, 4.3, 18.7):
+        ax_op.axvline(thr, color="#94a3b8", ls=":", lw=0.65, alpha=0.8, zorder=1)
+    ax_op.axvline(1.0, color="#0f172a", ls="-", lw=1.05, alpha=0.85, zorder=2)
+
+    low_cut_str = f"<{op_low['cutoff']:.2f}" if op_low.get("cutoff") is not None else "<2.5%"
+    hi_cut_str = f">{op_high['cutoff']:.2f}" if op_high.get("cutoff") is not None else ">97.5%"
+    hi_star = " ★" if primary_tail == "high" else ""
+    lo_star = " ★" if primary_tail == "low" else ""
+
+    op_rows = [
+        (3.45, f"High ({hi_cut_str}) Abn{hi_star}", op_high.get("oddspath_ps3"), op_high.get("ps3_strength", "N/A"), False, primary_tail == "high"),
+        (2.55, f"High ({hi_cut_str}) Norm{hi_star}", op_high.get("oddspath_bs3"), op_high.get("bs3_strength", "N/A"), True, primary_tail == "high"),
+        (1.30, f"Low ({low_cut_str}) Abn{lo_star}", op_low.get("oddspath_ps3"), op_low.get("ps3_strength", "N/A"), False, primary_tail == "low"),
+        (0.40, f"Low ({low_cut_str}) Norm{lo_star}", op_low.get("oddspath_bs3"), op_low.get("bs3_strength", "N/A"), True, primary_tail == "low"),
+    ]
+    ax_op.axhline(1.925, color="#cbd5e1", ls="--", lw=0.8, zorder=1)
+
+    has_any_op = False
+    for y_r, r_lbl, op_val, str_lbl, is_ben, is_prim in op_rows:
+        if op_val is None or not np.isfinite(op_val) or op_val <= 0:
+            ax_op.text(
+                1.0,
+                y_r,
+                "N/A (0 controls)",
+                ha="center",
+                va="center",
+                fontsize=7.0,
+                color="#64748b",
+                style="italic",
+                bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.85),
+                zorder=4,
+            )
+            continue
+        has_any_op = True
+        x_plot = float(np.clip(op_val, x_min_op * 1.15, x_max_op * 0.85))
+        if (not is_ben) and op_val > 2.08:
+            col_m = "#943744" if op_val > 18.7 else ("#CA7682" if op_val > 4.3 else "#D68F99")
+        elif is_ben and op_val < 0.48:
+            col_m = "#176082" if op_val < 0.053 else ("#1D7AAB" if op_val < 0.23 else "#63A1C4")
+        else:
+            col_m = "#808080"
+        lw_seg = 2.6 if is_prim else 1.5
+        sz_pt = 64 if is_prim else 40
+        ax_op.plot([1.0, x_plot], [y_r, y_r], color=col_m, lw=lw_seg, alpha=0.92 if is_prim else 0.65, zorder=3)
+        ax_op.scatter(
+            [x_plot],
+            [y_r],
+            s=sz_pt,
+            color=col_m,
+            edgecolors="#0f172a" if is_prim else "white",
+            linewidths=0.9,
+            zorder=4,
+        )
+        short_str = str_lbl.replace("PS3_", "").replace("BS3_", "").replace("Indeterminate", "Indet.")
+        val_txt = f"{op_val:.2f} ({short_str})"
+        if x_plot >= 1.0:
+            ha_t, x_t = ("right", x_plot * 0.78) if x_plot > 14.0 else ("left", x_plot * 1.18)
+        else:
+            ha_t, x_t = ("left", x_plot * 1.25) if x_plot < 0.06 else ("right", x_plot * 0.84)
+        ax_op.text(
+            x_t,
+            y_r,
+            val_txt,
+            ha=ha_t,
+            va="center",
+            fontsize=7.1,
+            fontweight="bold" if is_prim else "normal",
+            color="#0f172a" if is_prim else "#475569",
+            bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.82),
+            zorder=5,
+        )
+
+    ax_op.set_yticks([r[0] for r in op_rows])
+    ax_op.set_yticklabels([r[1] for r in op_rows], fontsize=7.6)
+    ax_op.set_ylim(-0.20, 4.75)
+    ax_op.set_xticks([0.053, 0.23, 0.48, 1.0, 2.08, 4.3, 18.7])
+    ax_op.set_xticklabels(["0.05", "0.23", "0.48", "1", "2.1", "4.3", "18.7"], fontsize=7.3)
+    ax_op.minorticks_off()
+    ax_op.set_xlabel("OddsPath (log scale; ← BS3 Benign | PS3 Pathogenic →)")
+    ax_op.set_title("ACMG/AMP OddsPath (Both Directions; ★ = Primary)", fontsize=9.6, fontweight="bold")
+    if not has_any_op:
+        ax_op.text(
+            1.0,
+            2.1,
+            "Insufficient ClinVar controls\nfor OddsPath calibration",
+            ha="center",
+            va="center",
+            fontsize=8.3,
+            color="#475569",
+        )
+
     fig.suptitle(
-        f"{gene} — Assay Distributions by Variant Class, ClinVar ≥{min_stars}★ Controls & ROC Curve (SpliceAI ≤ {sa_cut:.2f})",
+        f"{gene} — Assay Distributions, ClinVar ≥{min_stars}★ Controls, ROC Curve & OddsPath (SpliceAI ≤ {sa_cut:.2f})",
         fontsize=12.0,
         fontweight="bold",
-        y=0.993,
+        y=0.994,
     )
     res = _save_fig(fig, out_dir / "03_class_clinvar_histogram")
     plt.close(fig)
