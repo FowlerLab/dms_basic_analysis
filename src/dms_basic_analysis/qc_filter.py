@@ -32,6 +32,7 @@ class FilterAudit:
     pairwise_pearson: dict[str, float]
     pairwise_spearman: dict[str, float]
     replicate_median_barcodes: dict[int, float]
+    replicate_summary: list[dict[str, Any]]
     auto_flagged_replicates: list[dict[str, Any]]
     excluded_replicates: list[int]
     kept_replicates: list[int]
@@ -238,6 +239,7 @@ def filter_and_reaggregate(
             pairwise_pearson={},
             pairwise_spearman={},
             replicate_median_barcodes={},
+            replicate_summary=[],
             auto_flagged_replicates=[],
             excluded_replicates=[],
             kept_replicates=[],
@@ -352,6 +354,52 @@ def filter_and_reaggregate(
         and np.isfinite(v)
     ]
 
+    # Build per-replicate summary table (one row per replicate with counts, barcodes & vs-other-rep r/rho)
+    count_channels = sorted(
+        {
+            col.rsplit("_", 1)[0].replace("count_", "", 1)
+            for col in work.columns
+            if col.startswith("count_") and col.rsplit("_", 1)[-1].isdigit()
+        }
+    )
+    rep_summary: list[dict[str, Any]] = []
+    for r in reps:
+        sc_col = f"{score_prefix}_{r}"
+        sc_vals = pd.to_numeric(work[sc_col], errors="coerce")
+        bc_col = f"quant_barcodes_rep_{r}"
+        med_bc = (
+            round(float(pd.to_numeric(work[bc_col], errors="coerce").median()), 2)
+            if bc_col in work.columns
+            else None
+        )
+        ch_meds: dict[str, float] = {}
+        for ch in count_channels:
+            cc = f"count_{ch}_{r}"
+            if cc in work.columns:
+                ch_meds[ch] = round(float(pd.to_numeric(work[cc], errors="coerce").median()), 1)
+        vs_corrs: dict[str, dict[str, float | None]] = {}
+        for o in reps:
+            if o == r:
+                vs_corrs[str(o)] = {"r": None, "rho": None}
+            else:
+                key = f"rep{min(r, o)}_vs_rep{max(r, o)}"
+                rv = pearson.get(key)
+                rhov = spearman.get(key)
+                vs_corrs[str(o)] = {
+                    "r": round(float(rv), 4) if (rv is not None and np.isfinite(rv)) else None,
+                    "rho": round(float(rhov), 4) if (rhov is not None and np.isfinite(rhov)) else None,
+                }
+        rep_summary.append(
+            {
+                "replicate": int(r),
+                "status": "Excluded" if r in excl_set else "Kept",
+                "n_scored": int(np.isfinite(sc_vals.to_numpy(dtype=float)).sum()),
+                "median_barcodes": med_bc,
+                "median_counts_by_channel": ch_meds,
+                "vs_replicates": vs_corrs,
+            }
+        )
+
     audit = FilterAudit(
         n_input_variants=n_input,
         n_output_variants=len(cleaned),
@@ -360,6 +408,7 @@ def filter_and_reaggregate(
         pairwise_pearson=pearson,
         pairwise_spearman=spearman,
         replicate_median_barcodes=rep_med_bcs,
+        replicate_summary=rep_summary,
         auto_flagged_replicates=auto_flagged,
         excluded_replicates=sorted(excl_set),
         kept_replicates=kept_reps,

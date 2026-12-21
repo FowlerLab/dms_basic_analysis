@@ -1,18 +1,21 @@
-"""Generate the Variant Effect Map Report (Markdown + self-contained interactive HTML)."""
+"""Generate the Variant Effect Map Report (Markdown + self-contained interactive multi-layer 3D HTML)."""
 
 from __future__ import annotations
 
 import base64
 import html
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import yaml
 
 from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
+from dms_basic_analysis.plotting import CLINVAR_COLORS, _domain_palette, get_cluster_colors
 
 
 def _fmt_num(val: Any, decimals: int = 3, suffix: str = "") -> str:
@@ -64,7 +67,7 @@ def generate_report(
     clean_df: pd.DataFrame,
     pos_df: pd.DataFrame,
 ) -> tuple[Path, Path]:
-    """Build <GENE>_variant_effect_map_report.md and self-contained .html."""
+    """Build <GENE>_variant_effect_map_report.md and self-contained interactive .html."""
     gene = cfg.protein.gene or "TARGET"
     up = annotation_summary.get("uniprot") or {}
     st = annotation_summary.get("structure") or {}
@@ -73,6 +76,8 @@ def generate_report(
     vep = annotation_summary.get("vep") or {}
     narrative = _load_narrative(cfg.report.narrative_file)
 
+    uniprot_id = str(up.get("uniprot_id") or "")
+    ensg = str(up.get("ensembl_gene_id") or "")
     prot_len = int(up.get("length") or pos_df["position"].max())
     n_mis = int((clean_df["variant_category"] == "missense").sum())
     n_syn = int((clean_df["variant_category"] == "synonymous").sum())
@@ -84,16 +89,21 @@ def generate_report(
 
     syn_t = filter_audit.get("synonymous_thresholds") or {}
     low_cut = syn_t.get("lower_cutoff")
+    high_cut = syn_t.get("upper_cutoff")
     frac_mis_low = (
         100.0 * float((clean_df.loc[clean_df["variant_category"] == "missense", "score_clean"] < low_cut).mean())
         if low_cut is not None and n_mis > 0
+        else None
+    )
+    frac_mis_high = (
+        100.0 * float((clean_df.loc[clean_df["variant_category"] == "missense", "score_clean"] > high_cut).mean())
+        if high_cut is not None and n_mis > 0
         else None
     )
 
     title = cfg.report.title or f"{gene} Variant Effect Map Report ({cfg.assay.assay_type})"
     date_str = datetime.now().strftime("%Y-%m-%d")
 
-    # Helper for relative markdown image path from report/
     def _md_img(key: str, caption: str) -> str:
         p_str = (figure_paths.get(key) or {}).get("png")
         if not p_str:
@@ -101,11 +111,16 @@ def generate_report(
         rel = Path("../figures") / Path(p_str).name
         return f"![{caption}]({rel.as_posix()})\n\n*{caption}*\n"
 
-    # Build Markdown sections
+    uniprot_link = f"[{uniprot_id}](https://www.uniprot.org/uniprotkb/{uniprot_id})" if uniprot_id else "—"
+    ensg_link = f"[{ensg}](https://www.ensembl.org/Homo_sapiens/Gene/Summary?g={ensg})" if ensg else "—"
+    gnomad_link = f"[gnomAD v4](https://gnomad.broadinstitute.org/gene/{ensg}?dataset=gnomad_r4)" if ensg else "gnomAD v4"
+    clinvar_link = f"[ClinVar](https://www.ncbi.nlm.nih.gov/clinvar/?term={gene}%5Bgene%5D)"
+
     md: list[str] = [
         f"# {title}",
         "",
-        f"**Gene:** `{gene}` (UniProt `{up.get('uniprot_id', '—')}`, {prot_len} aa) · "
+        f"**Gene:** `{gene}` (UniProt {uniprot_link}, Ensembl {ensg_link}, {prot_len} aa) · "
+        f"**Resources:** {clinvar_link} · {gnomad_link} · "
         f"**Assay:** `{cfg.assay.assay_type}` (`{cfg.assay.condition}`) · "
         f"**Construct:** {cfg.assay.construct_tag or '—'} · "
         f"**Generated:** {date_str}",
@@ -120,6 +135,7 @@ def generate_report(
         md.append(str(narrative["executive_summary"]).strip())
         md.append("")
 
+    sa_cut = cv.get("max_spliceai_cutoff", 0.20)
     md.extend(
         [
             "| Metric | Value |",
@@ -128,16 +144,16 @@ def generate_report(
             f"| Missense coverage | **{cov_pct:.1f}%** ({n_mis:,} / {theo_mis:,}; {pos_scored}/{prot_len} positions) |",
             f"| Replicates kept / excluded | Kept: `{filter_audit.get('kept_replicates')}` · Excluded: `{filter_audit.get('excluded_replicates') or 'none'}` |",
             f"| Kept-replicate correlation | Mean Pearson *r* = **{_fmt_num(filter_audit.get('kept_pairwise_pearson_mean'))}** · Spearman *ρ* = **{_fmt_num(filter_audit.get('kept_pairwise_spearman_mean'))}** |",
-            f"| Synonymous 2.5–97.5% range | {_fmt_num(syn_t.get('lower_cutoff'))} – {_fmt_num(syn_t.get('upper_cutoff'))} (median {_fmt_num(syn_t.get('synonymous_median'))}; {_fmt_num(frac_mis_low, 1, '%')} of missense score low) |",
+            f"| Synonymous 2.5–97.5% range | {_fmt_num(low_cut)} – {_fmt_num(high_cut)} (median {_fmt_num(syn_t.get('synonymous_median'))}; {_fmt_num(frac_mis_low, 1, '%')} low / {_fmt_num(frac_mis_high, 1, '%')} high missense) |",
             f"| Structure–function | Score vs RSA *ρ* = **{_fmt_num(st.get('spearman_score_vs_rsa'))}** (*p* = {_fmt_p(st.get('p_score_vs_rsa'))}); Buried med = {_fmt_num(st.get('buried_median_score'))} vs Exposed = {_fmt_num(st.get('exposed_median_score'))} |",
-            f"| ClinVar (≥{cv.get('min_stars', 2)}★ missense) | {cv.get('n_plp', 0)} P/LP (med {_fmt_num(cv.get('plp_median'))}) vs {cv.get('n_blb', 0)} B/LB (med {_fmt_num(cv.get('blb_median'))}); AUROC = **{_fmt_num(cv.get('auroc_plp_vs_blb') or cv.get('auroc_plp_vs_syn'))}** |",
+            f"| ClinVar (≥{cv.get('min_stars', 2)}★ missense, SpliceAI ≤ {sa_cut:.2f}) | {cv.get('n_plp', 0)} P/LP (med {_fmt_num(cv.get('plp_median'))}) vs {cv.get('n_blb', 0)} B/LB (med {_fmt_num(cv.get('blb_median'))}); AUROC = **{_fmt_num(cv.get('auroc_plp_vs_blb') or cv.get('auroc_plp_vs_syn'))}** |",
             f"| gnomAD v4 missense | {gn.get('n_observed_in_gnomad', 0):,} observed ({_fmt_num(100*(gn.get('frac_observed_in_gnomad') or 0), 1, '%')}); pLI = {_fmt_num((gn.get('constraint') or {}).get('pLI'), 2)}, LOEUF = {_fmt_num((gn.get('constraint') or {}).get('oe_lof_upper'), 2)} |",
             f"| Variant effect predictors | AlphaMissense *ρ* = **{_fmt_num((vep.get('alphamissense') or {}).get('spearman_rho'))}** (n={(vep.get('alphamissense') or {}).get('n', 0):,}); REVEL *ρ* = **{_fmt_num((vep.get('revel') or {}).get('spearman_rho'))}** (n={(vep.get('revel') or {}).get('n', 0):,}) |",
             "",
         ]
     )
 
-    # Section 2: Protein Background & Assay
+    # ---------------- Section 2: Protein Background, Domain Cartoon & Interactive 3D Structure ----------------
     md.extend(["## 2. Protein Background & Assay", ""])
     if narrative.get("protein_background"):
         md.append(str(narrative["protein_background"]).strip())
@@ -145,6 +161,13 @@ def generate_report(
     elif up.get("function_summary"):
         md.append(str(up["function_summary"]).strip())
         md.append("")
+
+    if "00_domain_architecture" in figure_paths:
+        md.append(_md_img("00_domain_architecture", f"Figure 1. {gene} domain architecture, construct tag orientation, functional landmarks, and canonical experimental PDB structure spans."))
+
+    # Placeholder replaced by the unified multi-layer interactive 3D structure viewer in HTML
+    md.append("<!-- INTERACTIVE_3D_VIEWER -->")
+    md.append("")
 
     if narrative.get("assay_interpretation"):
         md.append("### Assay Design & What It Resolves")
@@ -155,12 +178,10 @@ def generate_report(
         md.append(
             f"This dataset measures **{cfg.assay.assay_type}** (`{cfg.assay.condition}`) for **{gene}** "
             f"({cfg.assay.construct_tag or 'tagged construct'}) in {cfg.assay.cell_line} cells. "
-            f"Scores are normalized to wild type (`WT = {cfg.assay.wt_expected:.1f}`), where lower values indicate "
-            f"reduced steady-state protein abundance (destabilization, misfolding, or accelerated degradation)."
+            f"Scores are normalized to wild type (`WT = {cfg.assay.wt_expected:.1f}`)."
         )
         md.append("")
 
-    # Domain table
     domains = up.get("domains") or []
     if domains:
         md.extend(
@@ -175,12 +196,12 @@ def generate_report(
             md.append(f"| {d['name']} | {d['start']}–{d['end']} | {d.get('source', 'Annotated')} |")
         md.append("")
 
-    # Section 3: Data Quantity & Quality
+    # ---------------- Section 3: Data Quantity, Quality & Per-Replicate Summary Table ----------------
     md.extend(["## 3. Data Quantity, Quality & Filtering", ""])
     excl_reps = filter_audit.get("excluded_replicates") or []
     if excl_reps:
         md.append(
-            f"**Filtering decision:** Replicate(s) `{excl_reps}` were excluded prior to final score aggregation. "
+            f"**Filtering decision:** Replicate(s) `{excl_reps}` were excluded prior to final score aggregation."
         )
         for item in filter_audit.get("auto_flagged_replicates") or []:
             md.append(f"- *Auto-flagged:* {item['reason']}")
@@ -195,29 +216,56 @@ def generate_report(
         md.append(str(narrative["data_quality_notes"]).strip())
         md.append("")
 
-    # Pairwise correlations table
-    if filter_audit.get("pairwise_pearson"):
-        md.extend(
-            [
-                "| Replicate Pair | Pearson *r* | Spearman *ρ* | Status |",
-                "| :--- | :---: | :---: | :---: |",
-            ]
-        )
-        for k_pair, r_v in filter_audit["pairwise_pearson"].items():
-            rho_v = (filter_audit.get("pairwise_spearman") or {}).get(k_pair)
-            pair_reps = [int(t.replace("rep", "")) for t in k_pair.split("_vs_")]
-            status = "Excluded" if any(r in excl_reps for r in pair_reps) else "Kept"
-            md.append(f"| {k_pair.replace('_', ' ')} | {_fmt_num(r_v)} | {_fmt_num(rho_v)} | {status} |")
+    # Per-replicate table (1 row per replicate, with counts, barcodes, and vs-rep r/rho columns!)
+    rep_rows = filter_audit.get("replicate_summary") or []
+    avail_reps = filter_audit.get("available_replicates") or []
+    if rep_rows:
+        # Determine channels present
+        all_chs: list[str] = []
+        for rr in rep_rows:
+            for ch in (rr.get("median_counts_by_channel") or {}).keys():
+                if ch not in all_chs:
+                    all_chs.append(ch)
+        ch_hdr = f"Median Reads / Variant ({' / '.join(all_chs)})" if all_chs else "Median Reads / Variant"
+        vs_hdrs = [f"vs Rep {r} (*r* / *ρ*)" for r in avail_reps]
+        hdr = ["Replicate", "Status", "Variants Scored", "Median BCs / Var", ch_hdr] + vs_hdrs
+        align = [":---:", ":---:", ":---:", ":---:", ":---:"] + [":---:"] * len(vs_hdrs)
+        md.append("| " + " | ".join(hdr) + " |")
+        md.append("| " + " | ".join(align) + " |")
+        for rr in rep_rows:
+            r_id = rr["replicate"]
+            st_lbl = f"**{rr['status']}**" if rr["status"] == "Excluded" else rr["status"]
+            ch_dict = rr.get("median_counts_by_channel") or {}
+            ch_val = " / ".join(f"{ch_dict[c]:,.0f}" if c in ch_dict else "—" for c in all_chs) if all_chs else "—"
+            vs_cells = []
+            vs_map = rr.get("vs_replicates") or {}
+            for o in avail_reps:
+                if o == r_id:
+                    vs_cells.append("—")
+                else:
+                    entry = vs_map.get(str(o)) or {}
+                    rv, rhov = entry.get("r"), entry.get("rho")
+                    vs_cells.append(f"{_fmt_num(rv)} / {_fmt_num(rhov)}")
+            row_cells = [
+                f"**Rep {r_id}**",
+                st_lbl,
+                f"{rr['n_scored']:,}",
+                _fmt_num(rr.get("median_barcodes"), 1),
+                ch_val,
+            ] + vs_cells
+            md.append("| " + " | ".join(row_cells) + " |")
         md.append("")
 
-    md.append(_md_img("01_qc_replicates", f"Figure 1. {gene} replicate correlations, positional missense coverage, and barcode support."))
+    md.append(_md_img("01_qc_replicates", f"Figure 2. {gene} pairwise replicate correlations, individual replicate score distributions (Synonymous / Missense / Nonsense), positional coverage, and integer-aligned barcode support."))
 
-    # Section 4: Variant Effect Landscape & Structure–Function (incl. Position Clustering)
+    # ---------------- Section 4: Variant Effect Landscape, Structure–Function & Hierarchical Clustering ----------------
     md.extend(
         [
             "## 4. Variant Effect Landscape, Structure–Function & Position Clustering",
             "",
-            _md_img("02_heatmap_domains", f"Figure 2. {gene} domain-annotated substitution heatmap with secondary structure and positional mean score."),
+            "*Color convention (Fowler Lab standard): **Blue** = reduced score / loss-of-function (< WT 1.0); **White** = WT-like (1.0); **Red** = increased score / gain-of-signal (> WT 1.0).*",
+            "",
+            _md_img("02_heatmap_domains", f"Figure 3. {gene} domain-annotated substitution heatmap with secondary structure and positional mean score (Blue = reduced / LoF, Red = increased / GoF)."),
         ]
     )
     if narrative.get("structure_function_notes"):
@@ -240,37 +288,42 @@ def generate_report(
             )
         md.append("")
 
-    md.append(_md_img("06_structure_function", f"Figure 3. {gene} structure–function relationships (RSA, burial, pLDDT, domains) and 3D score projections."))
+    md.append(_md_img("06_structure_function", f"Figure 4. {gene} structure–function stratification (RSA, burial, pLDDT, domains) and shaded 3D ribbon projections colored by positional mean score (Blue = LoF, Red = GoF)."))
 
     if cluster_summary and cluster_summary.get("clusters"):
+        k_cl = int(cluster_summary["optimal_k"])
+        cl_colors = get_cluster_colors(k_cl)
+        sil_val = (cluster_summary.get("silhouette_by_k") or {}).get(str(k_cl))
+        if sil_val is None:
+            sil_val = (cluster_summary.get("silhouette_by_k") or {}).get(k_cl)
         md.extend(
             [
-                "### Position Substitution-Profile Clustering",
+                "### Hierarchical Position Clustering (Ward Linkage)",
                 "",
-                f"Hierarchical Ward clustering of positions by their 20-amino-acid substitution profiles identified "
-                f"**k = {cluster_summary['optimal_k']}** distinct positional archetypes "
-                f"(silhouette = {_fmt_num((cluster_summary.get('silhouette_by_k') or {}).get(cluster_summary['optimal_k']))}).",
+                f"Agglomerative **hierarchical clustering** (using Ward's minimum-variance linkage on 20-amino-acid substitution profiles across positions with ≥{cfg.clustering.min_missense_per_position} missense variants) identified "
+                f"**k = {k_cl}** distinct positional archetypes (silhouette = {_fmt_num(sil_val)}). Each cluster is assigned a unique color shown in the top annotation bar and mapped individually onto 3D protein ribbons below (and interactively in the [3D viewer](#interactive-3d-viewer) in Section 2).",
                 "",
-                "| Cluster | Archetype Interpretation | Positions | Mean Score | Hydrophobic | Polar/Charged | Proline | % Buried | Mean pLDDT | Mean AM | ClinVar P/LP | Representative Sites |",
-                "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+                "| Cluster | Color | Archetype Interpretation | Positions | Mean Score | Hydrophobic | Polar/Charged | Proline | % Buried | Mean pLDDT | Mean AM | Representative Sites |",
+                "| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
             ]
         )
         for c in cluster_summary["clusters"]:
+            cid = int(c["cluster_id"])
+            chex = cl_colors[cid - 1]
             bur_s = f"{100*c['frac_buried']:.0f}%" if c.get("frac_buried") is not None else "—"
             md.append(
-                f"| **C{c['cluster_id']}** | {c['label']} | {c['n_positions']} | {_fmt_num(c['mean_score'])} | "
+                f"| **C{cid}** | `{chex}` | {c['label']} | {c['n_positions']} | {_fmt_num(c['mean_score'])} | "
                 f"{_fmt_num(c['mean_hydrophobic_score'])} | {_fmt_num(c['mean_polar_charged_score'])} | "
                 f"{_fmt_num(c.get('mean_proline_score'))} | {bur_s} | {_fmt_num(c.get('mean_plddt'), 1)} | "
-                f"{_fmt_num(c.get('mean_alphamissense'))} | {c.get('n_clinvar_plp', 0)} | "
-                f"`{', '.join(c.get('example_positions') or [])}` |"
+                f"{_fmt_num(c.get('mean_alphamissense'))} | `{', '.join(c.get('example_positions') or [])}` |"
             )
         md.append("")
         if narrative.get("clustering_notes"):
             md.append(str(narrative["clustering_notes"]).strip())
             md.append("")
-        md.append(_md_img("07_position_clustering", f"Figure 4. {gene} position substitution-profile clustering, PCA, structural enrichment, and sequence layout."))
+        md.append(_md_img("07_position_clustering", f"Figure 5. {gene} hierarchical position clustering (Ward linkage) with unique-color cluster bar on top, cluster mean profiles, sequence map, and {k_cl} individual per-cluster 3D ribbon structures."))
 
-    # Section 5: Human & Clinical Variants (ClinVar + gnomAD)
+    # ---------------- Section 5: Human & Clinical Variants (ClinVar + SpliceAI<=0.2 + gnomAD) ----------------
     md.extend(["## 5. Human & Clinical Variants (ClinVar & gnomAD)", ""])
     if narrative.get("clinical_variants_notes"):
         md.append(str(narrative["clinical_variants_notes"]).strip())
@@ -283,10 +336,20 @@ def generate_report(
         else "low-abundance tail (`< syn 2.5%`)"
     )
     vus_abn_val = cv.get("vus_high_fraction") if cv.get("effect_direction") == "high" else cv.get("vus_low_fraction")
+    n_excl_sa = int(cv.get("n_excluded_spliceai") or 0)
+    excl_sa_list = cv.get("excluded_spliceai_variants") or []
+    sa_excl_note = (
+        f"**{n_excl_sa}** ≥{cv.get('min_stars', 2)}★ missense variant(s) excluded for predicted splicing (`SpliceAI DS_max > {sa_cut:.2f}`): "
+        + ", ".join(f"`{x['variant']}` ({x['clinvar_class']}, DS={x['spliceai_ds_max']})" for x in excl_sa_list[:8])
+        if n_excl_sa > 0
+        else f"0 ≥{cv.get('min_stars', 2)}★ missense variants exceeded `SpliceAI DS_max > {sa_cut:.2f}`."
+    )
+
     md.extend(
         [
-            f"### ClinVar Missense Classification (Primary Filter: ≥{cv.get('min_stars', 2)}★)",
+            f"### ClinVar Missense Classification (Strictly Missense, ≥{cv.get('min_stars', 2)}★, SpliceAI ≤ {sa_cut:.2f})",
             "",
+            f"- **Variant filtering:** Restricted strictly to **single-amino-acid missense variants** (frameshifts, nonsense, and indels excluded) with **SpliceAI DS_max ≤ {sa_cut:.2f}** ([Jaganathan et al., 2019](https://pubmed.ncbi.nlm.nih.gov/30661751/)) to remove likely splice-altering variants that transgenic cDNA assays cannot detect. {sa_excl_note}",
             f"- **≥{cv.get('min_stars', 2)}★ scored missense variants:** **{cv.get('n_plp', 0)}** P/LP (median {_fmt_num(cv.get('plp_median'))}), "
             f"**{cv.get('n_blb', 0)}** B/LB (median {_fmt_num(cv.get('blb_median'))}), "
             f"**{cv.get('n_vus', 0)}** VUS (median {_fmt_num(cv.get('vus_median'))}; "
@@ -296,34 +359,42 @@ def generate_report(
             f"Mann-Whitney *p* = {_fmt_p(cv.get('mwu_p_plp_vs_blb'))}, "
             f"sensitivity = {_fmt_num(100*(cv.get('sensitivity_at_syn_cutoff') or 0), 1, '%') if cv.get('sensitivity_at_syn_cutoff') is not None else '—'}, "
             f"specificity = {_fmt_num(100*(cv.get('specificity_at_syn_cutoff') or 0), 1, '%') if cv.get('specificity_at_syn_cutoff') is not None else '—'}, "
-            f"OddsPath (Pathogenic) = {_fmt_num(cv.get('oddspath_pathogenic'), 2)}.",
-            f"- *For reference (≥1★ including single-submitter/conflicting):* {c1.get('P/LP', 0)} P/LP (med {_fmt_num(cv.get('ge_1star_plp_median'))}), "
+            f"OddsPath (Pathogenic) = {_fmt_num(cv.get('oddspath_pathogenic'), 2)} ([Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/)).",
+            f"- *Secondary context (≥1★ SpliceAI-filtered missense):* {c1.get('P/LP', 0)} P/LP (med {_fmt_num(cv.get('ge_1star_plp_median'))}), "
             f"{c1.get('B/LB', 0)} B/LB (med {_fmt_num(cv.get('ge_1star_blb_median'))}), "
             f"{c1.get('VUS', 0)} VUS, {c1.get('Conflicting', 0)} Conflicting "
             f"(≥1★ AUROC = {_fmt_num(cv.get('ge_1star_auroc_plp_vs_blb'))}, MWU *p* = {_fmt_p(cv.get('ge_1star_mwu_p'))}).",
             "",
-            _md_img("03_class_clinvar_histogram", f"Figure 5. {gene} variant effect distributions by mutation class and ClinVar ≥{cv.get('min_stars', 2)}★ missense overlay."),
+            _md_img("03_class_clinvar_histogram", f"Figure 6. {gene} separate per-class assay score histograms with SpliceAI-filtered ClinVar ≥{cv.get('min_stars', 2)}★ missense P/LP (crimson dashed lines) and B/LB (teal dashed lines) overlaid on the missense distribution."),
         ]
     )
 
-    # List notable ClinVar >=2* P/LP variants in a concise table
+    # Table of scored ClinVar >=2* P/LP and B/LB missense variants (SpliceAI-filtered) with clickable ClinVar IDs!
     mis = clean_df[clean_df["variant_category"] == "missense"].copy()
-    cv_plp = mis[(mis["clinvar_stars"].fillna(-1) >= cv.get("min_stars", 2)) & (mis["clinvar_class"] == "P/LP")].sort_values("score_clean")
-    if not cv_plp.empty:
+    pass_sa = mis["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in mis.columns else pd.Series(True, index=mis.index)
+    cv_ctrl = mis[
+        (mis["clinvar_stars"].fillna(-1) >= cv.get("min_stars", 2))
+        & pass_sa
+        & (mis["clinvar_class"].isin(["P/LP", "B/LB"]))
+    ].sort_values(["clinvar_class", "score_clean"], ascending=[False, False])
+    if not cv_ctrl.empty:
         md.extend(
             [
-                f"**Scored ClinVar ≥{cv.get('min_stars', 2)}★ P/LP missense variants (showing up to 20):**",
+                f"**Scored ClinVar ≥{cv.get('min_stars', 2)}★ missense controls (SpliceAI ≤ {sa_cut:.2f}):**",
                 "",
-                "| Variant | Domain | Score | Class | Stars | AlphaMissense | REVEL | gnomAD AF |",
-                "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+                "| Variant | ClinVar Class | Stars | ClinVar Record | Domain | Score | Assay Call | SpliceAI DS_max | AlphaMissense | REVEL | gnomAD AF |",
+                "| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
-        for r in cv_plp.head(20).itertuples(index=False):
+        for r in cv_ctrl.head(25).itertuples(index=False):
+            cid_s = str(getattr(r, "clinvar_id", "") or "").replace(".0", "")
+            cv_url = f"[{cid_s}](https://www.ncbi.nlm.nih.gov/clinvar/variation/{cid_s}/)" if cid_s and cid_s != "nan" else "—"
             af_v = getattr(r, "gnomad_af", 0.0)
             af_s = f"{af_v:.2e}" if (af_v and af_v > 0) else "0"
+            sa_v = getattr(r, "clinvar_spliceai_ds_max", None)
             md.append(
-                f"| `{r.variant}` | {getattr(r, 'domain', '—')} | {_fmt_num(r.score_clean)} | "
-                f"{getattr(r, 'classification_clean', '—')} | {int(r.clinvar_stars)}★ | "
+                f"| `{r.variant}` | **{r.clinvar_class}** | {int(r.clinvar_stars)}★ | {cv_url} | {getattr(r, 'domain', '—')} | "
+                f"**{_fmt_num(r.score_clean)}** | {getattr(r, 'classification_clean', '—')} | {_fmt_num(sa_v, 2)} | "
                 f"{_fmt_num(getattr(r, 'am_pathogenicity', None))} | {_fmt_num(getattr(r, 'revel_score', None))} | {af_s} |"
             )
         md.append("")
@@ -332,7 +403,7 @@ def generate_report(
     c_gn = gn.get("constraint") or {}
     md.extend(
         [
-            "### Population Variation (gnomAD v4)",
+            f"### Population Variation ({gnomad_link})",
             "",
             f"- **Gene constraint:** pLI = **{_fmt_num(c_gn.get('pLI'), 3)}**, LOEUF = **{_fmt_num(c_gn.get('oe_lof_upper'), 3)}**, "
             f"missense Z = **{_fmt_num(c_gn.get('mis_z'), 2)}** (o/e mis = {_fmt_num(c_gn.get('oe_mis'), 3)}).",
@@ -346,7 +417,7 @@ def generate_report(
     if gn.get("tier_summary"):
         md.extend(
             [
-                "| gnomAD v4 AF Tier | Scored Missense | Median Score | % Low Abundance |",
+                "| gnomAD v4 AF Tier | Scored Missense | Median Score | % Low Score |",
                 "| :--- | :---: | :---: | :---: |",
             ]
         )
@@ -354,18 +425,18 @@ def generate_report(
             fl = f"{100*t['frac_low']:.1f}%" if t.get("frac_low") is not None else "—"
             md.append(f"| {t['tier']} | {t['n']:,} | {_fmt_num(t['median_score'])} | {fl} |")
         md.append("")
-    md.append(_md_img("04_gnomad_human_variants", f"Figure 6. {gene} abundance scores versus gnomAD v4 allele frequencies and frequency tiers."))
+    md.append(_md_img("04_gnomad_human_variants", f"Figure 7. {gene} scores versus gnomAD v4 allele frequencies (strictly overlaid with SpliceAI-filtered ClinVar ≥{cv.get('min_stars', 2)}★ missense controls) and frequency tiers."))
 
-    # Section 6: Variant Effect Predictors (AlphaMissense & REVEL)
+    # ---------------- Section 6: Variant Effect Predictors (AlphaMissense & REVEL) ----------------
     am_s = vep.get("alphamissense") or {}
     rev_s = vep.get("revel") or {}
     am_q = am_s.get("quadrants") or {}
     rev_q = rev_s.get("quadrants") or {}
     md.extend(
         [
-            "## 6. Variant Effect Predictors (AlphaMissense & REVEL)",
+            "## 6. Variant Effect Predictors ([AlphaMissense](https://pubmed.ncbi.nlm.nih.gov/37733863/) & [REVEL](https://pubmed.ncbi.nlm.nih.gov/27666373/))",
             "",
-            "| Predictor | Scored Missense Matched | Spearman *ρ* | Pearson *r* | Concordant LoF (Low Abund + High VEP) | Discordant Non-Destabilizing (WT Abund + High VEP) | Concordant Benign | Low Abund + Low VEP |",
+            "| Predictor | Scored Missense Matched | Spearman *ρ* | Pearson *r* | Concordant LoF (Low Score + High VEP) | High VEP + Non-Low Score | Concordant Benign | Low Score + Low VEP |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
             f"| **AlphaMissense** (all 19×L; ≥0.564) | {am_s.get('n', 0):,} | **{_fmt_num(am_s.get('spearman_rho'))}** | {_fmt_num(am_s.get('pearson_r'))} | "
             f"{am_q.get('concordant_lof_destabilizing', 0):,} | {am_q.get('discordant_pred_pathogenic_wt_abundance', 0):,} | "
@@ -382,36 +453,13 @@ def generate_report(
     if narrative.get("vep_notes"):
         md.append(str(narrative["vep_notes"]).strip())
         md.append("")
+    md.append(_md_img("05_vep_predictors", f"Figure 8. {gene} scores versus AlphaMissense and REVEL, and linear positional comparison across domains."))
 
-    top_disc = am_s.get("top_non_destabilizing_predicted_pathogenic_positions") or []
-    if top_disc:
-        md.extend(
-            [
-                "**Top positions predicted pathogenic by AlphaMissense (≥0.564) yet retaining WT-like abundance (candidate catalytic, binding, or regulatory sites):**",
-                "",
-                "| Residue | Domain | Discordant Substitutions | Mean Abundance Score | Mean AlphaMissense |",
-                "| :--- | :--- | :---: | :---: | :---: |",
-            ]
-        )
-        for drow in top_disc[:10]:
-            md.append(
-                f"| `{drow['residue']}` | {drow['domain']} | {drow['n_discordant']} | "
-                f"{_fmt_num(drow['mean_score'])} | {_fmt_num(drow['mean_vep'])} |"
-            )
-        md.append("")
-    md.append(_md_img("05_vep_predictors", f"Figure 7. {gene} abundance scores versus AlphaMissense and REVEL, highlighting non-destabilizing predicted-pathogenic hotspots."))
-
-    # Section 7: Caveats, Next Steps & Key References
+    # ---------------- Section 7 & 8: Caveats, Next Steps & Key References ----------------
     md.extend(["## 7. Caveats & Recommended Next Steps", ""])
     if narrative.get("caveats_and_next_steps"):
         md.append(str(narrative["caveats_and_next_steps"]).strip())
         md.append("")
-    else:
-        md.append(
-            "- Abundance assays directly identify misfolding/destabilizing loss-of-function variants, "
-            "but non-destabilizing functional variants (e.g., DNA-binding, catalytic, or protein–protein interaction interface disruptions) "
-            "often remain WT-like in abundance and require orthogonal functional or interaction assays.\n"
-        )
 
     refs = narrative.get("references") or []
     if refs:
@@ -424,29 +472,302 @@ def generate_report(
     md_text = "\n".join(md)
     md_path.write_text(md_text, encoding="utf-8")
 
-    # Build self-contained interactive HTML report with embedded figures + interactive 3Dmol.js structure viewer
     html_path = layout.report / f"{gene}_variant_effect_map_report.html"
     if cfg.report.include_html:
-        pdb_path = Path(st.get("projected_pdb", "")) if st.get("projected_pdb") else None
-        pdb_text = pdb_path.read_text(encoding="utf-8") if (pdb_path and pdb_path.exists()) else ""
+        viewer_html = _build_multilayer_3d_viewer_html(
+            gene=gene,
+            cfg=cfg,
+            annotation_summary=annotation_summary,
+            cluster_summary=cluster_summary,
+            clean_df=clean_df,
+            pos_df=pos_df,
+        )
         html_doc = _render_html_report(
             title=title,
-            gene=gene,
             md_text=md_text,
             figure_paths=figure_paths,
-            pdb_text=pdb_text,
-            wt_center=cfg.assay.wt_expected,
+            viewer_html=viewer_html,
         )
         html_path.write_text(html_doc, encoding="utf-8")
 
     return md_path, html_path
 
 
-def _md_to_simple_html(md_text: str, figure_paths: dict[str, dict[str, str]]) -> str:
-    """Lightweight, zero-dependency Markdown-to-HTML converter tailored for Variant Effect Map reports."""
-    import re
+def _build_multilayer_3d_viewer_html(
+    *,
+    gene: str,
+    cfg: AnalysisConfig,
+    annotation_summary: dict[str, Any],
+    cluster_summary: dict[str, Any] | None,
+    clean_df: pd.DataFrame,
+    pos_df: pd.DataFrame,
+) -> str:
+    """Build ONE unified interactive 3Dmol.js ribbon viewer with clickable layers & PDB switcher."""
+    st = annotation_summary.get("structure") or {}
+    up = annotation_summary.get("uniprot") or {}
+    cv = annotation_summary.get("clinvar") or {}
+    domains = up.get("domains") or []
+    dpal = _domain_palette(domains)
 
-    # Map relative image filenames to embedded base64 URIs
+    pdb_path = Path(st.get("projected_pdb", "")) if st.get("projected_pdb") else None
+    af_pdb_text = pdb_path.read_text(encoding="utf-8") if (pdb_path and pdb_path.exists()) else ""
+    if not af_pdb_text:
+        return ""
+
+    # Prepare structures dictionary (AlphaFold + any downloaded canonical experimental PDBs!)
+    structures: list[dict[str, Any]] = [
+        {
+            "id": "alphafold",
+            "label": f"Full {gene} (AlphaFold {up.get('uniprot_id', '')})",
+            "pdb": af_pdb_text,
+            "has_dna": False,
+        }
+    ]
+    for cpdb in st.get("canonical_pdbs") or []:
+        p = Path(cpdb.get("pdb_path", ""))
+        if p.exists():
+            structures.append(
+                {
+                    "id": cpdb["pdb_id"],
+                    "label": cpdb.get("label") or f"PDB {cpdb['pdb_id']}",
+                    "pdb": p.read_text(encoding="utf-8", errors="replace"),
+                    "has_dna": bool(cpdb.get("has_dna", False)),
+                }
+            )
+
+    # Per-residue lookup maps for instant JS layer switching
+    score_by_pos: dict[int, float] = {}
+    am_by_pos: dict[int, float] = {}
+    dom_color_by_pos: dict[int, str] = {}
+    cluster_color_by_pos: dict[int, str] = {}
+    k_cl = int((cluster_summary or {}).get("optimal_k") or 0)
+    cl_colors = get_cluster_colors(k_cl) if k_cl > 0 else []
+
+    for r in pos_df.itertuples(index=False):
+        pos_i = int(r.position)
+        if pd.notna(r.mean_score):
+            score_by_pos[pos_i] = round(float(r.mean_score), 3)
+        if hasattr(r, "mean_am") and pd.notna(r.mean_am):
+            am_by_pos[pos_i] = round(float(r.mean_am), 3)
+        dom_color_by_pos[pos_i] = dpal.get(str(getattr(r, "domain", "")), "#cbd5e1")
+        if hasattr(r, "cluster_id") and pd.notna(r.cluster_id):
+            cid = int(r.cluster_id)
+            if 1 <= cid <= len(cl_colors):
+                cluster_color_by_pos[pos_i] = cl_colors[cid - 1]
+
+    # ClinVar >=min_stars (SpliceAI-filtered) missense P/LP & B/LB positions + labels
+    mis = clean_df[clean_df["variant_category"] == "missense"].copy()
+    min_stars = int(cv.get("min_stars", 2))
+    pass_sa = mis["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in mis.columns else pd.Series(True, index=mis.index)
+    cv_hi = mis[(mis["clinvar_stars"].fillna(-1) >= min_stars) & pass_sa]
+    plp_res: dict[int, list[str]] = {}
+    blb_res: dict[int, list[str]] = {}
+    for r in cv_hi.itertuples(index=False):
+        if pd.isna(r.position):
+            continue
+        p = int(r.position)
+        lbl = f"{r.variant} ({r.score_clean:.2f})"
+        if r.clinvar_class == "P/LP":
+            plp_res.setdefault(p, []).append(lbl)
+        elif r.clinvar_class == "B/LB":
+            blb_res.setdefault(p, []).append(lbl)
+
+    # Zoom buttons for non-linker domains
+    zoom_buttons = [{"label": "Full View", "start": None, "end": None}]
+    for d in domains:
+        if "linker" not in str(d["name"]).lower():
+            zoom_buttons.append({"label": f"{d['name']} ({d['start']}–{d['end']})", "start": int(d["start"]), "end": int(d["end"])})
+    if cfg.protein.focus_structure_range and len(cfg.protein.focus_structure_range) == 2:
+        fs, fe = int(cfg.protein.focus_structure_range[0]), int(cfg.protein.focus_structure_range[1])
+        zoom_buttons.append({"label": f"Focus ({fs}–{fe})", "start": fs, "end": fe})
+
+    # Build legends HTML per layer
+    dom_legend = " · ".join(
+        f'<span class="swatch" style="background:{dpal.get(d["name"], "#94a3b8")}"></span> {html.escape(str(d["name"]))} ({d["start"]}–{d["end"]})'
+        for d in domains
+    )
+    cl_legend = " · ".join(
+        f'<span class="swatch" style="background:{cl_colors[int(c["cluster_id"])-1]}"></span> C{c["cluster_id"]}: {html.escape(str(c["label"])[:26])}'
+        for c in ((cluster_summary or {}).get("clusters") or [])
+    )
+
+    payload = {
+        "structures": structures,
+        "score_by_pos": score_by_pos,
+        "am_by_pos": am_by_pos,
+        "dom_color_by_pos": dom_color_by_pos,
+        "cluster_color_by_pos": cluster_color_by_pos,
+        "plp_res": plp_res,
+        "blb_res": blb_res,
+        "wt_center": cfg.assay.wt_expected,
+        "legends": {
+            "domains": dom_legend,
+            "score": 'Fowler Lab scale: <span class="swatch" style="background:#1d4ed8"></span> Reduced / LoF (&lt;0.6) · <span class="swatch" style="background:#f8fafc;border:1px solid #94a3b8"></span> WT (1.0) · <span class="swatch" style="background:#dc2626"></span> Increased / GoF (&gt;1.6) · <span class="swatch" style="background:#cbd5e1"></span> Unscored',
+            "clinvar": f'<span class="swatch" style="background:{CLINVAR_COLORS["P/LP"]}"></span> ClinVar ≥{min_stars}★ P/LP ({len(plp_res)} sites) · <span class="swatch" style="background:{CLINVAR_COLORS["B/LB"]}"></span> ClinVar ≥{min_stars}★ B/LB ({len(blb_res)} sites)',
+            "clusters": cl_legend or "Cluster assignments unavailable",
+            "am": '<span class="swatch" style="background:#2563eb"></span> Benign (AM ≤ 0.34) · <span class="swatch" style="background:#f59e0b"></span> Ambiguous · <span class="swatch" style="background:#dc2626"></span> Likely Pathogenic (AM ≥ 0.564)',
+        },
+    }
+
+    struct_btns = "\n".join(
+        f'<button class="vbtn struct-btn{" active" if i == 0 else ""}" data-sid="{html.escape(s["id"])}">{html.escape(s["label"])}</button>'
+        for i, s in enumerate(structures)
+    )
+    zoom_btns_html = "\n".join(
+        f'<button class="vbtn zoom-btn" data-start="{zb["start"] if zb["start"] is not None else ""}" data-end="{zb["end"] if zb["end"] is not None else ""}">{html.escape(zb["label"])}</button>'
+        for zb in zoom_buttons
+    )
+
+    return f"""
+<section id="interactive-3d-viewer" class="viewer-card">
+  <h3>Interactive 3D Structure Explorer — {html.escape(gene)} (Clickable Layers)</h3>
+  <div class="viewer-controls">
+    <div class="ctrl-row"><span class="ctrl-label">Structure:</span> {struct_btns}</div>
+    <div class="ctrl-row">
+      <span class="ctrl-label">Color Layer:</span>
+      <button class="vbtn layer-btn active" data-layer="score">Mean DMS Score (Blue=LoF / Red=GoF)</button>
+      <button class="vbtn layer-btn" data-layer="domains">Domains</button>
+      <button class="vbtn layer-btn" data-layer="clinvar">ClinVar ≥{min_stars}★ P/LP &amp; B/LB</button>
+      <button class="vbtn layer-btn" data-layer="clusters">Position Clusters</button>
+      <button class="vbtn layer-btn" data-layer="am">AlphaMissense</button>
+    </div>
+    <div class="ctrl-row"><span class="ctrl-label">Zoom:</span> {zoom_btns_html}</div>
+  </div>
+  <div id="viewer3d" style="width:100%;height:500px;position:relative;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;"></div>
+  <div id="viewer3d-legend" class="viewer-legend"></div>
+  <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
+  <script>
+    (function() {{
+      var DATA = {json.dumps(payload)};
+      window.addEventListener("DOMContentLoaded", function() {{
+        var el = document.getElementById("viewer3d");
+        var legEl = document.getElementById("viewer3d-legend");
+        if (typeof $3Dmol === "undefined") {{
+          el.innerHTML = "<p style='padding:16px;color:#64748b;'>3Dmol.js requires internet access; open the local score-projected .cif/.pdb file in Mol*, ChimeraX, or PyMOL.</p>";
+          return;
+        }}
+        var viewer = $3Dmol.createViewer(el, {{backgroundColor: "white"}});
+        var currentStruct = DATA.structures[0].id;
+        var currentLayer = "score";
+
+        function hexToInt(h) {{
+          return parseInt(h.replace("#", ""), 16);
+        }}
+        function scoreColor(val) {{
+          if (val === undefined || val === null || isNaN(val)) return 0xd1d5db;
+          var wt = DATA.wt_center || 1.0;
+          if (val <= wt) {{
+            var u = Math.max(0, Math.min(1, (val - 0.35) / Math.max(0.1, wt - 0.35)));
+            var r = Math.round(29 + u * 226), g = Math.round(78 + u * 177), b = Math.round(216 + u * 39);
+            return (r << 16) | (g << 8) | b;
+          }} else {{
+            var u = Math.max(0, Math.min(1, (val - wt) / 1.15));
+            var r = Math.round(255 - u * 35), g = Math.round(255 - u * 217), b = Math.round(255 - u * 217);
+            return (r << 16) | (g << 8) | b;
+          }}
+        }}
+        function amColor(val) {{
+          if (val === undefined || val === null || isNaN(val)) return 0xd1d5db;
+          if (val >= 0.564) return 0xdc2626;
+          if (val <= 0.34) return 0x2563eb;
+          return 0xf59e0b;
+        }}
+
+        function applyStyle() {{
+          viewer.removeAllLabels();
+          var stObj = DATA.structures.find(function(s) {{ return s.id === currentStruct; }}) || DATA.structures[0];
+          // Base protein ribbon style
+          var colorFn = function(atom) {{
+            var resi = String(atom.resi);
+            if (currentLayer === "domains") return hexToInt(DATA.dom_color_by_pos[resi] || "#cbd5e1");
+            if (currentLayer === "clusters") return hexToInt(DATA.cluster_color_by_pos[resi] || "#e2e8f0");
+            if (currentLayer === "am") return amColor(DATA.am_by_pos[resi]);
+            if (currentLayer === "clinvar") {{
+              if (DATA.plp_res[resi]) return 0xdc2626;
+              if (DATA.blb_res[resi]) return 0x0d9488;
+              return 0xe2e8f0;
+            }}
+            return scoreColor(DATA.score_by_pos[resi]);
+          }};
+          viewer.setStyle({{}}, {{cartoon: {{colorfunc: colorFn}}}});
+          // Render DNA cleanly when viewing a protein-DNA complex (e.g. PDB 4MHG)
+          if (stObj.has_dna) {{
+            viewer.setStyle({{resn: ["DA","DT","DG","DC","A","T","G","C"]}}, {{cartoon: {{color: "#475569"}}, stick: {{colorscheme: "grayCarbon", radius: 0.14}}}});
+          }}
+          if (currentLayer === "clinvar") {{
+            var plpIds = Object.keys(DATA.plp_res).map(Number);
+            var blbIds = Object.keys(DATA.blb_res).map(Number);
+            if (plpIds.length) {{
+              viewer.addStyle({{resi: plpIds, hetflag: false}}, {{stick: {{color: "#dc2626", radius: 0.22}}, sphere: {{color: "#dc2626", radius: 0.55}}}});
+              plpIds.forEach(function(p) {{
+                var atoms = viewer.selectedAtoms({{resi: p, atom: "CA"}});
+                if (atoms.length) viewer.addLabel(DATA.plp_res[String(p)].join(", "), {{position: atoms[0], backgroundColor: "#dc2626", fontColor: "white", fontSize: 11}});
+              }});
+            }}
+            if (blbIds.length) {{
+              viewer.addStyle({{resi: blbIds, hetflag: false}}, {{stick: {{color: "#0d9488", radius: 0.22}}, sphere: {{color: "#0d9488", radius: 0.55}}}});
+              blbIds.forEach(function(p) {{
+                var atoms = viewer.selectedAtoms({{resi: p, atom: "CA"}});
+                if (atoms.length) viewer.addLabel(DATA.blb_res[String(p)].join(", "), {{position: atoms[0], backgroundColor: "#0d9488", fontColor: "white", fontSize: 11}});
+              }});
+            }}
+          }}
+          legEl.innerHTML = DATA.legends[currentLayer] || "";
+          viewer.render();
+        }}
+
+        function loadModel(sid) {{
+          currentStruct = sid;
+          var stObj = DATA.structures.find(function(s) {{ return s.id === sid; }}) || DATA.structures[0];
+          viewer.clear();
+          viewer.addModel(stObj.pdb, "pdb");
+          applyStyle();
+          viewer.zoomTo();
+          viewer.render();
+        }}
+
+        document.querySelectorAll(".struct-btn").forEach(function(btn) {{
+          btn.addEventListener("click", function() {{
+            document.querySelectorAll(".struct-btn").forEach(function(b) {{ b.classList.remove("active"); }});
+            btn.classList.add("active");
+            loadModel(btn.dataset.sid);
+          }});
+        }});
+        document.querySelectorAll(".layer-btn").forEach(function(btn) {{
+          btn.addEventListener("click", function() {{
+            document.querySelectorAll(".layer-btn").forEach(function(b) {{ b.classList.remove("active"); }});
+            btn.classList.add("active");
+            currentLayer = btn.dataset.layer;
+            applyStyle();
+          }});
+        }});
+        document.querySelectorAll(".zoom-btn").forEach(function(btn) {{
+          btn.addEventListener("click", function() {{
+            var s = btn.dataset.start, e = btn.dataset.end;
+            if (!s || !e) {{ viewer.zoomTo(); }}
+            else {{
+              var resList = [];
+              for (var r = parseInt(s, 10); r <= parseInt(e, 10); r++) resList.push(r);
+              viewer.zoomTo({{resi: resList}});
+            }}
+            viewer.render();
+          }});
+        }});
+
+        loadModel(currentStruct);
+      }});
+    }})();
+  </script>
+</section>
+"""
+
+
+def _md_to_simple_html(
+    md_text: str,
+    figure_paths: dict[str, dict[str, str]],
+    viewer_html: str = "",
+) -> str:
+    """Zero-dependency Markdown-to-HTML converter supporting clickable links, tables, figures & 3D placeholder."""
     img_map: dict[str, str] = {}
     for _k, paths in figure_paths.items():
         p = Path(paths.get("png", ""))
@@ -461,14 +782,19 @@ def _md_to_simple_html(md_text: str, figure_paths: dict[str, dict[str, str]]) ->
 
     def _inline(s: str) -> str:
         s = html.escape(s)
+        # Convert markdown links [text](url or #anchor) BEFORE bold/italic so URLs with underscores stay intact
+        s = re.sub(
+            r"\[([^\]]+)\]\((https?://[^)\s]+|#[^)\s]+)\)",
+            lambda m: (
+                f'<a href="{m.group(2)}"'
+                + (' target="_blank" rel="noopener"' if m.group(2).startswith("http") else "")
+                + f">{m.group(1)}</a>"
+            ),
+            s,
+        )
         s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
         s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
         s = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", s)
-        s = re.sub(
-            r"\[([^\]]+)\]\((https?://[^)]+)\)",
-            r'<a href="\2" target="_blank" rel="noopener">\1</a>',
-            s,
-        )
         return s
 
     def _close_lists() -> None:
@@ -483,6 +809,16 @@ def _md_to_simple_html(md_text: str, figure_paths: dict[str, dict[str, str]]) ->
     i = 0
     while i < len(lines):
         ln = lines[i].rstrip()
+        if ln == "<!-- INTERACTIVE_3D_VIEWER -->":
+            if in_table:
+                out.append("</tbody></table>")
+                in_table = False
+            _close_lists()
+            if viewer_html:
+                out.append(viewer_html)
+            i += 1
+            continue
+
         if not ln:
             if in_table:
                 out.append("</tbody></table>")
@@ -491,7 +827,6 @@ def _md_to_simple_html(md_text: str, figure_paths: dict[str, dict[str, str]]) ->
             i += 1
             continue
 
-        # Image line
         m_img = re.match(r"^!\[([^\]]*)\]\(([^)]+)\)$", ln)
         if m_img:
             _close_lists()
@@ -501,12 +836,10 @@ def _md_to_simple_html(md_text: str, figure_paths: dict[str, dict[str, str]]) ->
             i += 1
             continue
 
-        # Table block
         if ln.startswith("|") and ln.endswith("|"):
             _close_lists()
             cells = [c.strip() for c in ln.strip("|").split("|")]
             if not in_table:
-                # Peek alignment row
                 out.append("<table><thead><tr>" + "".join(f"<th>{_inline(c)}</th>" for c in cells) + "</tr></thead><tbody>")
                 in_table = True
                 if i + 1 < len(lines) and set(lines[i + 1].replace("|", "").replace(":", "").replace("-", "").strip()) == set():
@@ -562,50 +895,11 @@ def _md_to_simple_html(md_text: str, figure_paths: dict[str, dict[str, str]]) ->
 def _render_html_report(
     *,
     title: str,
-    gene: str,
     md_text: str,
     figure_paths: dict[str, dict[str, str]],
-    pdb_text: str,
-    wt_center: float,
+    viewer_html: str,
 ) -> str:
-    body_html = _md_to_simple_html(md_text, figure_paths)
-    pdb_js = json.dumps(pdb_text)
-    viewer_block = ""
-    if pdb_text:
-        viewer_block = f"""
-<section class="viewer-card">
-  <h2>Interactive 3D Structure Viewer ({html.escape(gene)} — Colored by Positional Mean Score)</h2>
-  <p class="muted">Red = low abundance / destabilizing · White = WT-like ({wt_center:.1f}) · Blue = high abundance · Gray = unscored. Drag to rotate, scroll to zoom.</p>
-  <div id="viewer3d" style="width:100%;height:480px;position:relative;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;"></div>
-  <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
-  <script>
-    window.addEventListener("DOMContentLoaded", function() {{
-      if (typeof $3Dmol === "undefined") {{
-        document.getElementById("viewer3d").innerHTML = "<p style='padding:16px;color:#64748b;'>3Dmol.js requires internet access; open the local score-projected .cif/.pdb file in Mol*, ChimeraX, or PyMOL.</p>";
-        return;
-      }}
-      var viewer = $3Dmol.createViewer("viewer3d", {{backgroundColor: "white"}});
-      viewer.addModel({pdb_js}, "pdb");
-      viewer.setStyle({{}}, {{cartoon: {{colorfunc: function(atom) {{
-        if (atom.b < 0) return 0xdbeafe;
-        var t = Math.max(0, Math.min(1, (atom.b - 0.35) / 1.15));
-        if (t < 0.5) {{
-          var u = t / 0.5;
-          var r = 215, g = Math.round(48 + u * 207), b = Math.round(39 + u * 216);
-          return (r << 16) | (g << 8) | b;
-        }} else {{
-          var u = (t - 0.5) / 0.5;
-          var r = Math.round(255 - u * 210), g = Math.round(255 - u * 145), b = Math.round(255 - u * 40);
-          return (r << 16) | (g << 8) | b;
-        }}
-      }}}}}});
-      viewer.zoomTo();
-      viewer.render();
-    }});
-  </script>
-</section>
-"""
-
+    body_html = _md_to_simple_html(md_text, figure_paths, viewer_html=viewer_html)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -614,27 +908,35 @@ def _render_html_report(
   <title>{html.escape(title)}</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; background: #f8fafc; margin: 0; padding: 28px; line-height: 1.55; }}
-    .container {{ max-width: 1120px; margin: 0 auto; background: #ffffff; padding: 36px 44px; border-radius: 12px; box-shadow: 0 2px 14px rgba(15,23,42,0.06); }}
+    .container {{ max-width: 1180px; margin: 0 auto; background: #ffffff; padding: 36px 44px; border-radius: 12px; box-shadow: 0 2px 14px rgba(15,23,42,0.06); }}
     h1 {{ font-size: 1.85rem; margin-top: 0; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; }}
     h2 {{ font-size: 1.32rem; margin-top: 2rem; color: #1e293b; border-bottom: 1px solid #e2e8f0; padding-bottom: 5px; }}
     h3 {{ font-size: 1.05rem; margin-top: 1.4rem; color: #334155; }}
     code {{ background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }}
-    table {{ border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 0.88rem; }}
-    th, td {{ border: 1px solid #e2e8f0; padding: 6px 10px; text-align: left; }}
+    table {{ border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 0.86rem; }}
+    th, td {{ border: 1px solid #e2e8f0; padding: 6px 9px; text-align: left; }}
     th {{ background: #f1f5f9; font-weight: 600; }}
     tr:nth-child(even) td {{ background: #f8fafc; }}
     figure {{ margin: 18px 0 8px 0; text-align: center; }}
     figure img {{ max-width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 6px; }}
-    .muted {{ color: #64748b; font-size: 0.88rem; }}
-    .viewer-card {{ margin-top: 2rem; }}
-    a {{ color: #2563eb; }}
+    a {{ color: #1d4ed8; text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    .viewer-card {{ margin: 20px 0 24px 0; padding: 16px 20px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }}
+    .viewer-card h3 {{ margin-top: 0; margin-bottom: 10px; }}
+    .viewer-controls {{ display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }}
+    .ctrl-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
+    .ctrl-label {{ font-size: 0.82rem; font-weight: 600; color: #475569; min-width: 82px; }}
+    .vbtn {{ background: #ffffff; border: 1px solid #cbd5e1; color: #1e293b; border-radius: 6px; padding: 4px 10px; font-size: 0.8rem; cursor: pointer; transition: all 0.12s; }}
+    .vbtn:hover {{ background: #eff6ff; border-color: #3b82f6; }}
+    .vbtn.active {{ background: #1d4ed8; color: #ffffff; border-color: #1d4ed8; font-weight: 600; }}
+    .viewer-legend {{ margin-top: 10px; font-size: 0.84rem; color: #334155; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+    .swatch {{ display: inline-block; width: 11px; height: 11px; border-radius: 3px; vertical-align: middle; margin-right: 3px; }}
     @media print {{ body {{ background: white; padding: 0; }} .container {{ box-shadow: none; padding: 10px; }} }}
   </style>
 </head>
 <body>
   <div class="container">
     {body_html}
-    {viewer_block}
   </div>
 </body>
 </html>

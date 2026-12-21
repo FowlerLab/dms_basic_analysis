@@ -15,6 +15,7 @@ from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
 from dms_basic_analysis.fetch import fetch_from_cluster, fetch_from_local
 from dms_basic_analysis.plotting import (
     plot_class_and_clinvar_histogram,
+    plot_domain_architecture,
     plot_domain_heatmap,
     plot_gnomad_variants,
     plot_position_clustering,
@@ -204,11 +205,29 @@ def run_plot_step(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, dict[
 
     audit_obj = FilterAudit(**audit_d)
     gene = cfg.protein.gene or "TARGET"
-    domains = (ann_sum.get("uniprot") or {}).get("domains") or []
+    up_info = ann_sum.get("uniprot") or {}
+    domains = up_info.get("domains") or []
+    prot_len = int(up_info.get("length") or pos_df["position"].max())
     syn_t = audit_d.get("synonymous_thresholds")
     low_cut = syn_t.get("lower_cutoff") if syn_t else None
+    high_cut = syn_t.get("upper_cutoff") if syn_t else None
+    focus_range = (
+        (int(cfg.protein.focus_structure_range[0]), int(cfg.protein.focus_structure_range[1]))
+        if len(cfg.protein.focus_structure_range) == 2
+        else None
+    )
+    st_info = ann_sum.get("structure") or {}
 
     figs: dict[str, dict[str, str]] = {}
+    figs["00_domain_architecture"] = plot_domain_architecture(
+        gene,
+        prot_len,
+        domains,
+        construct_tag=cfg.assay.construct_tag,
+        functional_sites=cfg.protein.functional_sites or None,
+        canonical_pdbs=st_info.get("canonical_pdbs") or cfg.protein.canonical_pdbs or None,
+        out_dir=layout.figures,
+    )
     figs["01_qc_replicates"] = plot_qc_replicates(
         raw_df, ann_df, pos_df, audit_obj, domains, gene, layout.figures
     )
@@ -225,20 +244,31 @@ def run_plot_step(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, dict[
         min_stars=cfg.annotations.clinvar_min_stars,
     )
     figs["04_gnomad_human_variants"] = plot_gnomad_variants(
-        ann_df, ann_sum.get("gnomad") or {}, gene, layout.figures, low_cutoff=low_cut
+        ann_df,
+        ann_sum.get("gnomad") or {},
+        gene,
+        layout.figures,
+        low_cutoff=low_cut,
+        high_cutoff=high_cut,
+        min_stars=cfg.annotations.clinvar_min_stars,
     )
     figs["05_vep_predictors"] = plot_vep_predictors(
         ann_df, pos_df, ann_sum.get("vep") or {}, domains, gene, layout.figures, low_cutoff=low_cut
     )
 
     atom_df = None
-    st_info = ann_sum.get("structure") or {}
     proj_cif = Path(st_info.get("projected_cif", "")) if st_info.get("projected_cif") else None
     if proj_cif and proj_cif.exists():
         atom_df, _ = parse_mmcif_atoms(proj_cif)
 
     figs["06_structure_function"] = plot_structure_function(
-        pos_df, atom_df, st_info, gene, layout.figures, wt_center=cfg.assay.wt_expected
+        pos_df,
+        atom_df,
+        st_info,
+        gene,
+        layout.figures,
+        wt_center=cfg.assay.wt_expected,
+        focus_range=focus_range,
     )
 
     # Re-run clustering in-memory for plotting if cluster summary exists
@@ -247,7 +277,14 @@ def run_plot_step(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, dict[
             ann_df, pos_df, cfg.clustering, score_col="score_clean", syn_low_cutoff=low_cut
         )
         figs["07_position_clustering"] = plot_position_clustering(
-            cl_res, pos_df, domains, gene, layout.figures, wt_center=cfg.assay.wt_expected
+            cl_res,
+            pos_df,
+            domains,
+            gene,
+            layout.figures,
+            atom_df=atom_df,
+            wt_center=cfg.assay.wt_expected,
+            focus_range=focus_range,
         )
 
     (layout.data_processed / "figure_manifest.json").write_text(

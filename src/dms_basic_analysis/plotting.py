@@ -1,4 +1,4 @@
-"""Publication-grade DMS figures (lazy Matplotlib imports; outputs PNG + SVG)."""
+"""Publication-grade DMS figures (lazy Matplotlib imports; Fowler Lab Blue=LoF / Red=GoF palette; PNG + SVG)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,41 @@ import pandas as pd
 
 from dms_basic_analysis.clustering import AA_ORDER, ClusteringResult
 from dms_basic_analysis.qc_filter import FilterAudit
+from dms_basic_analysis.ribbon3d import render_ribbon_structure
+
+# Fowler Lab diverging colormap: Blue = Loss-of-Function / Reduced (< WT), White = WT (1.0), Red = Gain-of-Function / Increased (> WT)
+FOWLER_CMAP = "RdBu_r"
+
+# Distinct unique cluster colors (cool-to-warm aligned with ascending cluster mean score C1..C8)
+CLUSTER_PALETTE = [
+    "#1d4ed8",  # C1: deep blue
+    "#0d9488",  # C2: teal
+    "#eab308",  # C3: gold
+    "#f97316",  # C4: orange
+    "#dc2626",  # C5: crimson
+    "#7c3aed",  # C6: purple
+    "#db2777",  # C7: magenta
+    "#475569",  # C8: slate
+]
+
+CLINVAR_COLORS = {
+    "P/LP": "#dc2626",  # crimson
+    "B/LB": "#0d9488",  # teal
+    "VUS": "#94a3b8",   # neutral slate
+}
+
+
+def get_cluster_colors(k: int) -> list[str]:
+    if k <= len(CLUSTER_PALETTE):
+        # Spread across palette nicely for small k
+        if k == 3:
+            return ["#1d4ed8", "#d97706", "#dc2626"]
+        if k == 4:
+            return ["#1d4ed8", "#0d9488", "#f97316", "#dc2626"]
+        if k == 5:
+            return ["#2563eb", "#0d9488", "#eab308", "#f97316", "#dc2626"]
+        return CLUSTER_PALETTE[:k]
+    return [CLUSTER_PALETTE[i % len(CLUSTER_PALETTE)] for i in range(k)]
 
 
 def _save_fig(fig: Any, out_base: Path) -> dict[str, str]:
@@ -48,7 +83,7 @@ def _setup_style() -> tuple[Any, Any]:
 
 def _domain_palette(domains: list[dict[str, Any]]) -> dict[str, str]:
     colors = [
-        "#2b6cb0",
+        "#2563eb",
         "#d97706",
         "#0d9488",
         "#7c3aed",
@@ -66,7 +101,147 @@ def _domain_palette(domains: list[dict[str, Any]]) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Replicate QC & Coverage Figure
+# 0. Domain Architecture Cartoon (Section 2)
+# ---------------------------------------------------------------------------
+
+
+def plot_domain_architecture(
+    gene: str,
+    prot_len: int,
+    domains: list[dict[str, Any]],
+    *,
+    construct_tag: str = "",
+    functional_sites: list[dict[str, Any]] | None = None,
+    canonical_pdbs: list[dict[str, Any]] | None = None,
+    out_dir: Path,
+) -> dict[str, str]:
+    """Draw a publication-style linear domain architecture schematic with construct tag & PDB spans."""
+    _, plt = _setup_style()
+    from matplotlib.patches import Rectangle
+
+    fig, ax = plt.subplots(figsize=(13.2, 3.2))
+    dpal = _domain_palette(domains)
+
+    # Backbone bar
+    ax.plot([1, prot_len], [0.0, 0.0], color="#475569", lw=6.0, solid_capstyle="round", zorder=1)
+
+    # Optional N-term or C-term construct tag badge
+    tag_l = (construct_tag or "").lower()
+    if construct_tag:
+        tag_w = max(32, int(prot_len * 0.12))
+        if "c-term" in tag_l or "cterm" in tag_l:
+            tx = prot_len + 8
+            ax.plot([prot_len, tx], [0.0, 0.0], color="#64748b", lw=2.5, ls="--", zorder=1)
+        else:
+            tx = -tag_w - 8
+            ax.plot([tx + tag_w, 1], [0.0, 0.0], color="#64748b", lw=2.5, ls="--", zorder=1)
+        rect = Rectangle(
+            (tx, -0.22),
+            tag_w,
+            0.44,
+            facecolor="#f1f5f9",
+            edgecolor="#475569",
+            lw=1.3,
+            zorder=3,
+        )
+        ax.add_patch(rect)
+        ax.text(
+            tx + tag_w / 2.0,
+            0.0,
+            construct_tag.replace("N-term ", "").replace("C-term ", ""),
+            ha="center",
+            va="center",
+            fontsize=7.8,
+            fontweight="bold",
+            color="#1e293b",
+            zorder=4,
+        )
+
+    # Domain boxes
+    for d in domains:
+        ds, de = int(d["start"]), int(d["end"])
+        name = str(d["name"])
+        col = dpal.get(name, "#2563eb")
+        is_linker = "linker" in name.lower()
+        h = 0.24 if is_linker else 0.48
+        alpha = 0.45 if is_linker else 0.92
+        rect = Rectangle(
+            (ds, -h / 2.0),
+            max(1, de - ds),
+            h,
+            facecolor=col,
+            edgecolor="#0f172a" if not is_linker else col,
+            lw=1.1,
+            alpha=alpha,
+            zorder=3,
+        )
+        ax.add_patch(rect)
+        txt_col = "#0f172a" if is_linker else "white"
+        ax.text(
+            0.5 * (ds + de),
+            0.0,
+            f"{name}\n({ds}–{de})" if (de - ds) >= 55 else f"{name.split()[0]}\n{ds}–{de}",
+            ha="center",
+            va="center",
+            fontsize=7.8 if (de - ds) >= 55 else 7.0,
+            fontweight="bold",
+            color=txt_col,
+            zorder=4,
+        )
+
+    # Key landmark annotations above the bar
+    for idx, site in enumerate(functional_sites or []):
+        s_pos = int(site["start"])
+        e_pos = int(site.get("end", s_pos))
+        mid = 0.5 * (s_pos + e_pos)
+        label = str(site.get("label") or site.get("name") or "")
+        col = str(site.get("color") or "#dc2626")
+        y_top = 0.52 + (idx % 2) * 0.28
+        if e_pos > s_pos:
+            ax.plot([s_pos, e_pos], [0.34, 0.34], color=col, lw=3.0, zorder=5)
+            ax.plot([mid, mid], [0.34, y_top - 0.05], color=col, lw=0.9, ls=":", zorder=4)
+        else:
+            ax.plot([mid, mid], [0.24, y_top - 0.05], color=col, lw=1.0, zorder=4)
+            ax.scatter([mid], [0.24], s=24, color=col, zorder=5)
+        ax.text(mid, y_top, label, ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=col)
+
+    # Canonical PDB structural coverage brackets below the bar
+    for idx, pdb in enumerate(canonical_pdbs or []):
+        if pdb.get("start") and pdb.get("end"):
+            ps, pe = int(pdb["start"]), int(pdb["end"])
+            y_b = -0.48 - idx * 0.24
+            ax.plot([ps, pe], [y_b, y_b], color="#334155", lw=2.2)
+            ax.plot([ps, ps], [y_b, y_b + 0.08], color="#334155", lw=1.4)
+            ax.plot([pe, pe], [y_b, y_b + 0.08], color="#334155", lw=1.4)
+            ax.text(
+                0.5 * (ps + pe),
+                y_b - 0.06,
+                f"PDB {pdb['pdb_id']}: {pdb.get('short_desc', '')} (aa {ps}–{pe})",
+                ha="center",
+                va="top",
+                fontsize=7.6,
+                color="#334155",
+            )
+
+    x_left = -max(34, int(prot_len * 0.14)) if (construct_tag and "c-term" not in tag_l) else -10
+    x_right = prot_len + (max(34, int(prot_len * 0.14)) if (construct_tag and "c-term" in tag_l) else 15)
+    ax.set_xlim(x_left, x_right)
+    ax.set_ylim(-1.05, 1.15)
+    ax.set_yticks([])
+    ticks = [1] + [t for t in range(50, prot_len, 50) if (prot_len - t) >= 15] + [prot_len]
+    ax.set_xticks(ticks)
+    ax.set_xlabel(f"{gene} amino acid position (length = {prot_len} aa)")
+    ax.set_title(f"{gene} — Domain Architecture, Construct Tag & Structural Coverage", fontsize=11.5, fontweight="bold", pad=8)
+    for sp in ("left", "right", "top"):
+        ax.spines[sp].set_visible(False)
+
+    res = _save_fig(fig, out_dir / "00_domain_architecture")
+    plt.close(fig)
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 1. Replicate QC, Individual Replicate Histograms & Smooth Barcode Support
 # ---------------------------------------------------------------------------
 
 
@@ -82,15 +257,15 @@ def plot_qc_replicates(
     _, plt = _setup_style()
     reps = audit.available_replicates
     pairs = [(reps[i], reps[j]) for i in range(len(reps)) for j in range(i + 1, len(reps))]
-    n_pairs = max(1, min(len(pairs), 3))
-
-    fig = plt.figure(figsize=(13.5, 7.6))
-    gs = fig.add_gridspec(2, 3, height_ratios=[1.1, 1.0], hspace=0.38, wspace=0.30)
-
+    n_cols = max(3, len(reps))
     prefix = audit.score_prefix
     excl_set = set(audit.excluded_replicates)
 
-    for idx in range(n_pairs):
+    fig = plt.figure(figsize=(14.0, 10.8))
+    gs = fig.add_gridspec(3, n_cols, height_ratios=[1.05, 0.95, 0.95], hspace=0.40, wspace=0.28)
+
+    # Row 1: Pairwise replicate correlation scatters
+    for idx in range(n_cols):
         ax = fig.add_subplot(gs[0, idx])
         if idx < len(pairs):
             r1, r2 = pairs[idx]
@@ -124,8 +299,53 @@ def plot_qc_replicates(
         else:
             ax.axis("off")
 
-    # Bottom-left + center: Positional coverage across protein length
-    ax_cov = fig.add_subplot(gs[1, :2])
+    # Row 2: Individual replicate histograms (Synonymous / Missense / Nonsense or 3-nt del)
+    has_nons = (raw_df["variant_category"] == "nonsense").sum() >= 5
+    rep_class_specs = [
+        ("synonymous", "Synonymous", "#059669"),
+        ("missense", "Missense", "#2563eb"),
+        ("nonsense", "Nonsense", "#dc2626") if has_nons else ("3nt deletion", "3-nt deletion", "#d97706"),
+    ]
+    for idx in range(n_cols):
+        ax = fig.add_subplot(gs[1, idx])
+        if idx < len(reps):
+            r = reps[idx]
+            col = f"{prefix}_{r}"
+            vals_all = pd.to_numeric(raw_df[col], errors="coerce").dropna()
+            is_excl = r in excl_set
+            x_hi = min(4.5 if is_excl else 2.8, float(np.percentile(vals_all, 99)) + 0.1) if len(vals_all) else 2.5
+            x_lo = max(0.0, float(np.percentile(vals_all, 0.5)) - 0.05) if len(vals_all) else 0.0
+            bins = np.linspace(x_lo, x_hi, 40)
+            for cat, lbl, c_hex in rep_class_specs:
+                sub = pd.to_numeric(raw_df.loc[raw_df["variant_category"] == cat, col], errors="coerce").dropna()
+                if len(sub) >= 3:
+                    ax.hist(
+                        np.clip(sub, x_lo, x_hi),
+                        bins=bins,
+                        density=True,
+                        histtype="step",
+                        lw=1.7,
+                        color=c_hex,
+                        label=f"{lbl} (med={sub.median():.2f})",
+                    )
+                    ax.hist(
+                        np.clip(sub, x_lo, x_hi),
+                        bins=bins,
+                        density=True,
+                        alpha=0.14,
+                        color=c_hex,
+                    )
+            ax.axvline(1.0, color="#0f172a", ls=":", lw=1.1)
+            tag = " [EXCLUDED]" if is_excl else " [KEPT]"
+            ax.set_title(f"Replicate {r} Distribution{tag}", color="#b91c1c" if is_excl else "#0f172a")
+            ax.set_xlabel(f"Rep {r} score")
+            ax.set_ylabel("Density")
+            ax.legend(loc="upper right", fontsize=7.4, frameon=True)
+        else:
+            ax.axis("off")
+
+    # Row 3 left: Positional missense coverage
+    ax_cov = fig.add_subplot(gs[2, : n_cols - 1])
     dpal = _domain_palette(domains)
     for d in domains:
         ax_cov.axvspan(int(d["start"]), int(d["end"]), color=dpal.get(d["name"], "#94a3b8"), alpha=0.14)
@@ -139,33 +359,50 @@ def plot_qc_replicates(
     ax_cov.set_xlabel("Residue position")
     ax_cov.set_ylabel("Missense coverage (% of 19)")
     ax_cov.set_title(f"{gene} Positional Missense Coverage (Post-Filter)")
-    ax_cov.legend(loc="upper right", frameon=True)
+    ax_cov.legend(loc="lower right", frameon=True)
 
-    # Bottom-right: Barcode support distribution (clean)
-    ax_bc = fig.add_subplot(gs[1, 2])
+    # Row 3 right: Smooth integer-aligned barcode support histogram (fixes half-integer comb binning!)
+    ax_bc = fig.add_subplot(gs[2, n_cols - 1])
     if "mean_quant_barcodes_clean" in clean_df.columns:
         bcs = pd.to_numeric(clean_df["mean_quant_barcodes_clean"], errors="coerce").dropna()
-        cap = float(np.percentile(bcs, 98)) if len(bcs) else 30.0
-        ax_bc.hist(np.clip(bcs, 0, cap), bins=30, color="#3b82f6", alpha=0.8, edgecolor="white", lw=0.4)
-        ax_bc.axvline(float(bcs.median()), color="#1e293b", ls="--", lw=1.1, label=f"Median = {bcs.median():.1f}")
-        ax_bc.set_xlabel("Mean quantified barcodes / variant (kept reps)")
-        ax_bc.set_ylabel("Variants")
-        ax_bc.set_title("Barcode Support (Post-Filter)")
-        ax_bc.legend(frameon=True)
+        if len(bcs):
+            lo_b = int(np.floor(float(bcs.min())))
+            cap = int(np.ceil(float(np.percentile(bcs, 98))))
+            step = 1 if (cap - lo_b) <= 35 else max(2, int(np.ceil((cap - lo_b) / 25.0)))
+            edges = np.arange(lo_b - 0.25, cap + step + 0.25, step)
+            ax_bc.hist(
+                np.clip(bcs, lo_b, cap),
+                bins=edges,
+                color="#3b82f6",
+                alpha=0.82,
+                edgecolor="white",
+                lw=0.6,
+            )
+            ax_bc.axvline(
+                float(bcs.median()),
+                color="#0f172a",
+                ls="--",
+                lw=1.2,
+                label=f"Median = {bcs.median():.1f}",
+            )
+            ax_bc.set_xlabel(f"Mean quantified barcodes / variant (clipped at p98={cap})")
+            ax_bc.set_ylabel("Variants")
+            ax_bc.set_title("Barcode Support (Post-Filter, Integer-Aligned)")
+            ax_bc.legend(frameon=True)
     else:
         vc = clean_df["variant_category"].value_counts()
         ax_bc.barh(vc.index.astype(str), vc.values, color="#3b82f6")
         ax_bc.set_xlabel("Variants")
         ax_bc.set_title("Scored Variants by Class")
 
-    fig.suptitle(f"{gene} — Data Quality & Replicate Filtering", fontsize=12.5, fontweight="bold", y=0.99)
+    fig.suptitle(f"{gene} — Data Quality, Per-Replicate Distributions & Filtering", fontsize=12.8, fontweight="bold", y=0.992)
     res = _save_fig(fig, out_dir / "01_qc_replicates")
     plt.close(fig)
     return res
 
 
 # ---------------------------------------------------------------------------
-# 2. Domain-Annotated DMS Heatmap
+# 2. Domain-Annotated DMS Heatmap (Fowler Lab Colors: Blue=LoF, White=WT, Red=GoF)
 # ---------------------------------------------------------------------------
 
 
@@ -223,16 +460,16 @@ def plot_domain_heatmap(
 
     finite_vals = mat[np.isfinite(mat)]
     vmin = max(0.0, min(0.35, float(np.percentile(finite_vals, 2)))) if len(finite_vals) else 0.25
-    vmax = max(1.45, min(2.2, float(np.percentile(finite_vals, 98)))) if len(finite_vals) else 1.6
+    vmax = max(1.45, min(2.3, float(np.percentile(finite_vals, 98)))) if len(finite_vals) else 1.6
     if vmin >= wt_center:
         vmin = wt_center - 0.5
     if vmax <= wt_center:
         vmax = wt_center + 0.5
 
-    cmap = matplotlib.colormaps["RdBu"].with_extremes(bad="#f1f5f9")
+    # Fowler Lab convention: Blue = reduced / LoF, White = WT (1.0), Red = increased / GoF
+    cmap = matplotlib.colormaps[FOWLER_CMAP].with_extremes(bad="#f1f5f9")
     norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
 
-    # Split into balanced horizontal panels (~160-170 aa per panel)
     n_panels = max(1, int(np.ceil(prot_len / 170.0)))
     chunk = int(np.ceil(prot_len / n_panels))
 
@@ -240,7 +477,7 @@ def plot_domain_heatmap(
     outer = fig.add_gridspec(n_panels, 1, hspace=0.40)
 
     dpal = _domain_palette(domains)
-    ss_colors = {"helix": "#ef4444", "sheet": "#2563eb", "coil": "#e2e8f0", "": "#f1f5f9"}
+    ss_colors = {"helix": "#ea580c", "sheet": "#0284c7", "coil": "#e2e8f0", "": "#f1f5f9"}
     pos_mean = pos_df.set_index("position")["mean_score"].reindex(range(1, prot_len + 1)).to_numpy(dtype=float)
     pos_ss = pos_df.set_index("position")["secondary_structure"].reindex(range(1, prot_len + 1)).fillna("").to_list()
 
@@ -251,7 +488,6 @@ def plot_domain_heatmap(
         width = p_end - p_start + 1
         sub_gs = outer[pidx].subgridspec(4, 1, height_ratios=[0.22, 0.14, 0.60, 2.55], hspace=0.06)
 
-        # 1) Domain annotation bar
         ax_dom = fig.add_subplot(sub_gs[0])
         ax_dom.set_xlim(p_start - 0.5, p_end + 0.5)
         ax_dom.set_ylim(0, 1)
@@ -278,7 +514,6 @@ def plot_domain_heatmap(
         for sp in ax_dom.spines.values():
             sp.set_visible(False)
 
-        # 2) Secondary structure strip
         ax_ss = fig.add_subplot(sub_gs[1], sharex=ax_dom)
         ax_ss.set_ylim(0, 1)
         for pos in range(p_start, p_end + 1):
@@ -289,20 +524,18 @@ def plot_domain_heatmap(
         for sp in ax_ss.spines.values():
             sp.set_visible(False)
 
-        # 3) Positional mean missense score trace
         ax_tr = fig.add_subplot(sub_gs[2], sharex=ax_dom)
         xs = np.arange(p_start, p_end + 1)
         ys = pos_mean[p_start - 1 : p_end]
         ax_tr.axhline(wt_center, color="#64748b", ls=":", lw=0.9)
         if low_cutoff is not None:
-            ax_tr.axhline(low_cutoff, color="#dc2626", ls="--", lw=0.8, alpha=0.7)
+            ax_tr.axhline(low_cutoff, color="#1d4ed8", ls="--", lw=0.8, alpha=0.7)
         ax_tr.plot(xs, ys, color="#0f172a", lw=1.1)
         ax_tr.scatter(xs[np.isfinite(ys)], ys[np.isfinite(ys)], s=7, color="#1e293b", zorder=3)
-        ax_tr.set_ylim(max(0.0, vmin - 0.1), min(vmax + 0.15, np.nanmax(pos_mean) + 0.15) if np.any(np.isfinite(pos_mean)) else vmax)
+        ax_tr.set_ylim(max(0.0, vmin - 0.1), min(vmax + 0.18, np.nanmax(pos_mean) + 0.15) if np.any(np.isfinite(pos_mean)) else vmax)
         ax_tr.set_ylabel("Mean\nscore", fontsize=8)
         ax_tr.tick_params(axis="x", labelbottom=False)
 
-        # 4) Main 20-AA (+del/*) substitution heatmap
         ax_hm = fig.add_subplot(sub_gs[3], sharex=ax_dom)
         sub_mat = mat[:, p_start - 1 : p_end]
         im_handle = ax_hm.imshow(
@@ -313,7 +546,6 @@ def plot_domain_heatmap(
             norm=norm,
             extent=[p_start - 0.5, p_end + 0.5, n_rows - 0.5, -0.5],
         )
-        # Mark WT residues with small dark dots
         wt_x, wt_y = [], []
         for p in range(p_start, p_end + 1):
             w = wt_seq.get(p, "")
@@ -335,15 +567,14 @@ def plot_domain_heatmap(
         ax_hm.set_xlabel(f"Residue position ({p_start}–{p_end})")
         ax_hm.set_ylabel("Substitution")
 
-    # Colorbar & legend
     if im_handle is not None:
         cbar_ax = fig.add_axes([0.92, 0.25, 0.015, 0.50])
         cbar = fig.colorbar(im_handle, cax=cbar_ax)
-        cbar.set_label("Abundance score (WT = 1.0)", fontsize=9.5)
+        cbar.set_label("Score (Blue = reduced / LoF · White = WT 1.0 · Red = increased / GoF)", fontsize=9.0)
 
     legend_handles = [
-        Patch(facecolor="#ef4444", label="α-helix"),
-        Patch(facecolor="#2563eb", label="β-sheet"),
+        Patch(facecolor="#ea580c", label="α-helix"),
+        Patch(facecolor="#0284c7", label="β-sheet"),
         Patch(facecolor="#e2e8f0", label="Coil / linker"),
         Patch(facecolor="#f1f5f9", edgecolor="#94a3b8", label="Missing"),
     ]
@@ -356,7 +587,7 @@ def plot_domain_heatmap(
         fontsize=8.2,
     )
     fig.suptitle(
-        f"{gene} — Domain-Annotated Variant Effect Map (• = WT amino acid)",
+        f"{gene} — Domain-Annotated Variant Effect Map (Blue = LoF, Red = GoF; • = WT)",
         fontsize=13,
         fontweight="bold",
         y=0.992,
@@ -367,7 +598,7 @@ def plot_domain_heatmap(
 
 
 # ---------------------------------------------------------------------------
-# 3. Variant Effect Histograms + ClinVar (>=2*) Overlay
+# 3. Separate Faceted Class Histograms + ClinVar (>=2*, SpliceAI<=0.2) Dashed Lines
 # ---------------------------------------------------------------------------
 
 
@@ -382,60 +613,138 @@ def plot_class_and_clinvar_histogram(
     min_stars: int = 2,
 ) -> dict[str, str]:
     _, plt = _setup_style()
-    fig, (ax_top, ax_bot) = plt.subplots(
-        2, 1, figsize=(10.5, 7.2), sharex=True, gridspec_kw={"height_ratios": [1.5, 1.0], "hspace": 0.12}
-    )
-
-    scores_all = pd.to_numeric(clean_df["score_clean"], errors="coerce").dropna()
-    x_lo = max(0.0, float(np.percentile(scores_all, 0.5)) - 0.05) if len(scores_all) else 0.0
-    x_hi = min(3.0, float(np.percentile(scores_all, 99.5)) + 0.08) if len(scores_all) else 2.0
-    bins = np.linspace(x_lo, x_hi, 52)
 
     class_specs = [
-        ("synonymous", "Synonymous", "#059669", 0.45),
-        ("missense", "Missense", "#2563eb", 0.42),
-        ("3nt deletion", "3-nt deletion", "#d97706", 0.42),
-        ("nonsense", "Nonsense", "#dc2626", 0.45),
-        ("frameshift", "Frameshift", "#7c3aed", 0.35),
+        ("synonymous", "Synonymous", "#059669"),
+        ("missense", "Missense", "#2563eb"),
+        ("3nt deletion", "3-nt deletion", "#d97706"),
+        ("nonsense", "Nonsense", "#7c3aed"),
+        ("frameshift", "Frameshift", "#475569"),
     ]
-    for cat, lbl, col, alpha in class_specs:
+    active_classes = []
+    for cat, lbl, col in class_specs:
         vals = pd.to_numeric(
             clean_df.loc[clean_df["variant_category"] == cat, "score_clean"], errors="coerce"
         ).dropna()
         if len(vals) >= 3:
-            ax_top.hist(
-                np.clip(vals, x_lo, x_hi),
-                bins=bins,
-                density=True,
-                alpha=alpha,
-                color=col,
-                edgecolor=col,
-                lw=0.7,
-                label=f"{lbl} (n={len(vals):,}, med={vals.median():.2f})",
-            )
+            active_classes.append((cat, lbl, col, vals))
 
-    ax_top.axvline(wt_center, color="#0f172a", ls=":", lw=1.2, label=f"WT ({wt_center:.1f})")
-    if syn_thresholds:
-        lo_c = syn_thresholds["lower_cutoff"]
-        hi_c = syn_thresholds["upper_cutoff"]
-        ax_top.axvline(lo_c, color="#059669", ls="--", lw=1.0, label=f"Syn 2.5–97.5% ({lo_c:.2f}–{hi_c:.2f})")
-        ax_top.axvline(hi_c, color="#059669", ls="--", lw=1.0)
-        ax_bot.axvline(lo_c, color="#059669", ls="--", lw=1.0, alpha=0.8)
-        ax_bot.axvline(hi_c, color="#059669", ls="--", lw=1.0, alpha=0.8)
-    ax_bot.axvline(wt_center, color="#0f172a", ls=":", lw=1.2)
+    scores_all = pd.to_numeric(clean_df["score_clean"], errors="coerce").dropna()
+    x_lo = max(0.0, float(np.percentile(scores_all, 0.5)) - 0.05) if len(scores_all) else 0.0
+    x_hi = min(3.0, float(np.percentile(scores_all, 99.5)) + 0.12) if len(scores_all) else 2.2
+    bins = np.linspace(x_lo, x_hi, 52)
 
-    ax_top.set_ylabel("Density")
-    ax_top.set_title(f"{gene} — Variant Effect Distributions by Class & ClinVar (≥{min_stars}★ Missense)")
-    ax_top.legend(loc="upper right", frameon=True)
-
-    # Bottom panel: ClinVar >=min_stars missense strip + boxplot
+    # SpliceAI-filtered ClinVar >=min_stars missense variants
     mis = clean_df[clean_df["variant_category"] == "missense"].copy()
-    cv_hi = mis[mis["clinvar_stars"].fillna(-1) >= min_stars]
+    pass_sa = mis["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in mis.columns else pd.Series(True, index=mis.index)
+    cv_hi = mis[(mis["clinvar_stars"].fillna(-1) >= min_stars) & pass_sa]
+    plp_df = cv_hi[cv_hi["clinvar_class"] == "P/LP"].dropna(subset=["score_clean"]).sort_values("score_clean")
+    blb_df = cv_hi[cv_hi["clinvar_class"] == "B/LB"].dropna(subset=["score_clean"]).sort_values("score_clean")
+
+    n_cls = len(active_classes)
+    heights = [1.45 if cat == "missense" else 0.95 for cat, _, _, _ in active_classes] + [1.25]
+    fig, axes = plt.subplots(
+        n_cls + 1,
+        1,
+        figsize=(11.2, 1.55 * n_cls + 2.8),
+        sharex=True,
+        gridspec_kw={"height_ratios": heights, "hspace": 0.14},
+    )
+
+    lo_c = syn_thresholds["lower_cutoff"] if syn_thresholds else None
+    hi_c = syn_thresholds["upper_cutoff"] if syn_thresholds else None
+
+    for idx, (cat, lbl, col, vals) in enumerate(active_classes):
+        ax = axes[idx]
+        if lo_c is not None and hi_c is not None:
+            ax.axvspan(lo_c, hi_c, color="#059669", alpha=0.07, zorder=0)
+            ax.axvline(lo_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
+            ax.axvline(hi_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
+        ax.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
+
+        ax.hist(
+            np.clip(vals, x_lo, x_hi),
+            bins=bins,
+            density=True,
+            color=col,
+            alpha=0.58,
+            edgecolor=col,
+            lw=0.6,
+        )
+        ax.text(
+            0.012,
+            0.86,
+            f"{lbl}  (n = {len(vals):,}, median = {vals.median():.2f})",
+            transform=ax.transAxes,
+            va="top",
+            fontsize=8.8,
+            fontweight="bold",
+            color="#0f172a",
+            bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#e2e8f0", alpha=0.9),
+        )
+        ax.set_ylabel("Density", fontsize=8.2)
+
+        # Overlay ClinVar >=2* P/LP and B/LB missense variants as dashed vertical lines on the Missense panel!
+        if cat == "missense":
+            ymax = ax.get_ylim()[1]
+            ax.set_ylim(0, ymax * 1.42)
+            # Combine all labeled lines sorted left-to-right so we can cleanly stagger tiers with zero collisions
+            all_lines = [
+                (float(np.clip(r.score_clean, x_lo, x_hi)), str(r.variant), CLINVAR_COLORS["B/LB"], 1.35)
+                for r in blb_df.itertuples(index=False)
+            ] + [
+                (float(np.clip(r.score_clean, x_lo, x_hi)), str(r.variant), CLINVAR_COLORS["P/LP"], 1.45)
+                for r in plp_df.itertuples(index=False)
+            ]
+            all_lines.sort(key=lambda t: t[0])
+            tier_last_x = [-1e9, -1e9, -1e9]
+            min_dx = (x_hi - x_lo) * 0.085
+            for xv, vname, lcol, lw in all_lines:
+                ax.axvline(xv, color=lcol, ls="--", lw=lw, alpha=0.90, zorder=4)
+                if len(all_lines) <= 18:
+                    # Pick the lowest tier that has enough horizontal clearance
+                    chosen_t = 0
+                    for t_i in range(3):
+                        if xv - tier_last_x[t_i] >= min_dx:
+                            chosen_t = t_i
+                            break
+                    else:
+                        chosen_t = int(np.argmin(tier_last_x))
+                    tier_last_x[chosen_t] = xv
+                    y_lbl = ymax * (1.28 - 0.13 * chosen_t)
+                    ax.text(
+                        xv,
+                        y_lbl,
+                        vname,
+                        ha="center",
+                        va="bottom",
+                        fontsize=7.3,
+                        fontweight="bold",
+                        color=lcol,
+                        bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.82),
+                        zorder=6,
+                    )
+            from matplotlib.lines import Line2D
+
+            handles = [
+                Line2D([0], [0], color=CLINVAR_COLORS["P/LP"], ls="--", lw=1.5, label=f"ClinVar ≥{min_stars}★ P/LP (n={len(plp_df)})"),
+                Line2D([0], [0], color=CLINVAR_COLORS["B/LB"], ls="--", lw=1.5, label=f"ClinVar ≥{min_stars}★ B/LB (n={len(blb_df)})"),
+            ]
+            ax.legend(handles=handles, loc="center right", frameon=True, fontsize=7.8)
+
+    # Bottom panel: Clean ClinVar >=2* strip + boxplot (strictly missense, SpliceAI <= max)
+    ax_bot = axes[-1]
+    if lo_c is not None and hi_c is not None:
+        ax_bot.axvspan(lo_c, hi_c, color="#059669", alpha=0.07, zorder=0)
+        ax_bot.axvline(lo_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
+        ax_bot.axvline(hi_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
+    ax_bot.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
+
     rng = np.random.default_rng(42)
     groups = [
-        ("P/LP", f"ClinVar ≥{min_stars}★ P/LP", "#dc2626"),
-        ("VUS", f"ClinVar ≥{min_stars}★ VUS", "#94a3b8"),
-        ("B/LB", f"ClinVar ≥{min_stars}★ B/LB", "#0d9488"),
+        ("P/LP", f"ClinVar ≥{min_stars}★ P/LP", CLINVAR_COLORS["P/LP"]),
+        ("VUS", f"ClinVar ≥{min_stars}★ VUS", CLINVAR_COLORS["VUS"]),
+        ("B/LB", f"ClinVar ≥{min_stars}★ B/LB", CLINVAR_COLORS["B/LB"]),
     ]
     y_ticks, y_labels = [], []
     for y_pos, (cls_key, lbl, col) in enumerate(groups):
@@ -443,15 +752,15 @@ def plot_class_and_clinvar_histogram(
         y_ticks.append(y_pos)
         y_labels.append(f"{lbl}\n(n={len(vals)})")
         if len(vals) >= 1:
-            jitter = rng.uniform(-0.18, 0.18, size=len(vals))
+            jitter = rng.uniform(-0.16, 0.16, size=len(vals))
             ax_bot.scatter(
                 np.clip(vals, x_lo, x_hi),
                 y_pos + jitter,
                 color=col,
-                s=22 if cls_key != "VUS" else 12,
-                alpha=0.82 if cls_key != "VUS" else 0.45,
+                s=28 if cls_key != "VUS" else 13,
+                alpha=0.88 if cls_key != "VUS" else 0.50,
                 edgecolors="white",
-                linewidths=0.3,
+                linewidths=0.35,
                 zorder=3,
             )
         if len(vals) >= 3:
@@ -476,10 +785,10 @@ def plot_class_and_clinvar_histogram(
     ax_bot.set_yticklabels(y_labels)
     ax_bot.set_ylim(-0.6, len(groups) - 0.4)
     ax_bot.set_xlim(x_lo, x_hi)
-    ax_bot.set_xlabel("Clean abundance score")
+    ax_bot.set_xlabel("Clean abundance score (shaded green = synonymous 2.5–97.5% interval)")
 
-    # Metrics box
-    lines = []
+    sa_cut = clinvar_stats.get("max_spliceai_cutoff", 0.20)
+    lines = [f"Filter: missense, ≥{min_stars}★, SpliceAI ≤ {sa_cut:.2f}"]
     if clinvar_stats.get("auroc_plp_vs_blb") is not None:
         lines.append(f"AUROC (P/LP vs B/LB): {clinvar_stats['auroc_plp_vs_blb']:.3f}")
     elif clinvar_stats.get("auroc_plp_vs_syn") is not None:
@@ -492,25 +801,30 @@ def plot_class_and_clinvar_histogram(
         lines.append(f"VUS scoring high: {100*clinvar_stats['vus_high_fraction']:.1f}%")
     elif clinvar_stats.get("vus_low_fraction") is not None:
         lines.append(f"VUS scoring low: {100*clinvar_stats['vus_low_fraction']:.1f}%")
-    if lines:
-        ax_bot.text(
-            0.985,
-            0.95,
-            "\n".join(lines),
-            transform=ax_bot.transAxes,
-            ha="right",
-            va="top",
-            fontsize=8.3,
-            bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="#cbd5e1", alpha=0.92),
-        )
+    ax_bot.text(
+        0.985,
+        0.95,
+        "\n".join(lines),
+        transform=ax_bot.transAxes,
+        ha="right",
+        va="top",
+        fontsize=8.1,
+        bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="#cbd5e1", alpha=0.92),
+    )
 
+    fig.suptitle(
+        f"{gene} — Assay Distributions by Variant Class & ClinVar ≥{min_stars}★ Missense (SpliceAI ≤ {sa_cut:.2f})",
+        fontsize=12.2,
+        fontweight="bold",
+        y=0.994,
+    )
     res = _save_fig(fig, out_dir / "03_class_clinvar_histogram")
     plt.close(fig)
     return res
 
 
 # ---------------------------------------------------------------------------
-# 4. gnomAD Human Population Variants
+# 4. gnomAD Human Population Variants (Strictly >=min_stars & SpliceAI-filtered ClinVar overlay!)
 # ---------------------------------------------------------------------------
 
 
@@ -521,28 +835,60 @@ def plot_gnomad_variants(
     out_dir: Path,
     *,
     low_cutoff: float | None = None,
+    high_cutoff: float | None = None,
+    min_stars: int = 2,
 ) -> dict[str, str]:
     _, plt = _setup_style()
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.8), gridspec_kw={"wspace": 0.28})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 4.9), gridspec_kw={"wspace": 0.28})
 
     mis = clean_df[clean_df["variant_category"] == "missense"].copy()
     mis["gnomad_af"] = pd.to_numeric(mis.get("gnomad_af"), errors="coerce").fillna(0.0)
     obs = mis[mis["gnomad_af"] > 0].copy()
 
-    # Panel A: score vs log10(AF)
     if not obs.empty:
         log_af = np.log10(obs["gnomad_af"].to_numpy(dtype=float))
         sc = obs["score_clean"].to_numpy(dtype=float)
+        stars = pd.to_numeric(obs.get("clinvar_stars"), errors="coerce").fillna(-1)
+        pass_sa = obs["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in obs.columns else pd.Series(True, index=obs.index)
         cv = obs.get("clinvar_class", pd.Series("", index=obs.index)).fillna("")
-        bg_mask = ~cv.isin(["P/LP", "B/LB"])
-        ax1.scatter(log_af[bg_mask], sc[bg_mask], s=14, alpha=0.45, color="#475569", label="Other gnomAD missense")
-        if (cv == "B/LB").any():
-            ax1.scatter(log_af[cv == "B/LB"], sc[cv == "B/LB"], s=28, alpha=0.9, color="#0d9488", label="ClinVar B/LB", zorder=4)
-        if (cv == "P/LP").any():
-            ax1.scatter(log_af[cv == "P/LP"], sc[cv == "P/LP"], s=32, alpha=0.9, color="#dc2626", label="ClinVar P/LP", zorder=5)
+        is_hi_plp = (cv == "P/LP") & (stars >= min_stars) & pass_sa
+        is_hi_blb = (cv == "B/LB") & (stars >= min_stars) & pass_sa
+        bg_mask = ~(is_hi_plp | is_hi_blb)
+
+        ax1.scatter(log_af[bg_mask], sc[bg_mask], s=14, alpha=0.42, color="#64748b", label=f"gnomAD missense (n={int(bg_mask.sum())})")
+        if is_hi_blb.any():
+            ax1.scatter(
+                log_af[is_hi_blb],
+                sc[is_hi_blb],
+                s=44,
+                alpha=0.95,
+                color=CLINVAR_COLORS["B/LB"],
+                edgecolors="black",
+                linewidths=0.5,
+                label=f"ClinVar ≥{min_stars}★ B/LB (n={int(is_hi_blb.sum())})",
+                zorder=4,
+            )
+            for r in obs[is_hi_blb].itertuples(index=False):
+                ax1.text(np.log10(r.gnomad_af), r.score_clean + 0.06, str(r.variant), fontsize=7.3, color=CLINVAR_COLORS["B/LB"], fontweight="bold", ha="center")
+        if is_hi_plp.any():
+            ax1.scatter(
+                log_af[is_hi_plp],
+                sc[is_hi_plp],
+                s=48,
+                alpha=0.95,
+                color=CLINVAR_COLORS["P/LP"],
+                edgecolors="black",
+                linewidths=0.5,
+                label=f"ClinVar ≥{min_stars}★ P/LP (n={int(is_hi_plp.sum())})",
+                zorder=5,
+            )
+            for r in obs[is_hi_plp].itertuples(index=False):
+                ax1.text(np.log10(r.gnomad_af) + 0.08, r.score_clean + 0.04, str(r.variant), fontsize=7.3, color=CLINVAR_COLORS["P/LP"], fontweight="bold")
         ax1.axhline(1.0, color="#0f172a", ls=":", lw=1.0)
         if low_cutoff is not None:
-            ax1.axhline(low_cutoff, color="#dc2626", ls="--", lw=1.0, alpha=0.75, label=f"Low cutoff ({low_cutoff:.2f})")
+            ax1.axhline(low_cutoff, color="#1d4ed8", ls="--", lw=0.9, alpha=0.7, label=f"Syn 2.5% ({low_cutoff:.2f})")
+        if high_cutoff is not None:
+            ax1.axhline(high_cutoff, color="#dc2626", ls="--", lw=0.9, alpha=0.7, label=f"Syn 97.5% ({high_cutoff:.2f})")
         rho = gnomad_stats.get("spearman_score_vs_log10_af")
         if rho is not None:
             ax1.text(
@@ -551,17 +897,16 @@ def plot_gnomad_variants(
                 f"n = {len(obs):,} observed\nSpearman ρ = {rho:.3f}",
                 transform=ax1.transAxes,
                 va="top",
-                fontsize=8.5,
+                fontsize=8.4,
                 bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cbd5e1", alpha=0.92),
             )
-        ax1.legend(loc="lower right", frameon=True)
+        ax1.legend(loc="upper right", frameon=True, fontsize=7.5)
     else:
         ax1.text(0.5, 0.5, "No gnomAD missense variants matched", ha="center", va="center", transform=ax1.transAxes)
     ax1.set_xlabel("log10(gnomAD v4 allele frequency)")
     ax1.set_ylabel("Clean abundance score")
     ax1.set_title(f"{gene} — Score vs. gnomAD Allele Frequency")
 
-    # Panel B: Score distribution by AF tier
     tier_order = [
         ("Absent", mis["gnomad_af"] <= 0),
         ("Ultra-rare\n(<1e-5)", (mis["gnomad_af"] > 0) & (mis["gnomad_af"] < 1e-5)),
@@ -587,7 +932,9 @@ def plot_gnomad_variants(
             med.set_linewidth(1.5)
         ax2.axhline(1.0, color="#0f172a", ls=":", lw=1.0)
         if low_cutoff is not None:
-            ax2.axhline(low_cutoff, color="#dc2626", ls="--", lw=1.0, alpha=0.75)
+            ax2.axhline(low_cutoff, color="#1d4ed8", ls="--", lw=0.9, alpha=0.7)
+        if high_cutoff is not None:
+            ax2.axhline(high_cutoff, color="#dc2626", ls="--", lw=0.9, alpha=0.7)
 
     c = gnomad_stats.get("constraint") or {}
     c_lines = []
@@ -611,7 +958,7 @@ def plot_gnomad_variants(
     ax2.set_ylabel("Clean abundance score")
     ax2.set_title(f"{gene} — Score by Population Frequency Tier")
 
-    fig.suptitle(f"{gene} — Human Population Variation (gnomAD v4)", fontsize=12.5, fontweight="bold", y=1.01)
+    fig.suptitle(f"{gene} — Human Population Variation (gnomAD v4, ClinVar ≥{min_stars}★ Overlay)", fontsize=12.4, fontweight="bold", y=1.01)
     res = _save_fig(fig, out_dir / "04_gnomad_human_variants")
     plt.close(fig)
     return res
@@ -653,9 +1000,8 @@ def plot_vep_predictors(
             y = sub[col].to_numpy(dtype=float)
             hb = ax.hexbin(x, y, gridsize=34, cmap="Blues", mincnt=1, bins="log")
             fig.colorbar(hb, ax=ax, label="log10(count)", pad=0.02, shrink=0.85)
-            ax.axvline(cut, color="#dc2626", ls="--", lw=1.0, alpha=0.85)
+            ax.axvline(cut, color="#1d4ed8", ls="--", lw=1.0, alpha=0.85)
             ax.axhline(thresh, color="#7c3aed", ls="--", lw=1.0, alpha=0.85)
-            q = st.get("quadrants") or {}
             ax.text(
                 0.03,
                 0.96,
@@ -666,24 +1012,12 @@ def plot_vep_predictors(
                 fontsize=8.2,
                 bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cbd5e1", alpha=0.92),
             )
-            ax.text(
-                0.97,
-                0.96,
-                f"Pred. path. + WT abund:\n{q.get('discordant_pred_pathogenic_wt_abundance', 0):,}",
-                transform=ax.transAxes,
-                ha="right",
-                va="top",
-                fontsize=7.8,
-                color="#6d28d9",
-                bbox=dict(boxstyle="round,pad=0.25", fc="#f5f3ff", ec="#c4b5fd", alpha=0.9),
-            )
         else:
             ax.text(0.5, 0.5, f"Insufficient {key} scores", ha="center", va="center", transform=ax.transAxes)
         ax.set_xlabel("Clean abundance score")
         ax.set_ylabel(col.replace("_", " "))
         ax.set_title(title)
 
-    # Bottom spanning panel: positional mean score vs positional mean AlphaMissense (discordance map)
     ax_p = fig.add_subplot(gs[1, :])
     dpal = _domain_palette(domains)
     for d in domains:
@@ -693,9 +1027,9 @@ def plot_vep_predictors(
     m_sc = pos_df["mean_score"].to_numpy(dtype=float)
     m_am = pos_df["mean_am"].to_numpy(dtype=float)
 
-    l1 = ax_p.plot(pos, m_sc, color="#2563eb", lw=1.2, label="Positional mean abundance score (left axis)")
-    ax_p.axhline(cut, color="#2563eb", ls=":", lw=0.9, alpha=0.7)
-    ax_p.set_ylabel("Mean abundance score", color="#1d4ed8")
+    l1 = ax_p.plot(pos, m_sc, color="#2563eb", lw=1.2, label="Positional mean score (left axis)")
+    ax_p.axhline(1.0, color="#64748b", ls=":", lw=0.9, alpha=0.7)
+    ax_p.set_ylabel("Mean score", color="#1d4ed8")
     ax_p.tick_params(axis="y", labelcolor="#1d4ed8")
     ax_p.set_xlabel("Residue position")
     ax_p.set_xlim(1, int(pos_df["position"].max()))
@@ -708,8 +1042,8 @@ def plot_vep_predictors(
     ax_r.set_ylim(0, 1.05)
     ax_r.spines["right"].set_visible(True)
 
-    # Highlight discordant positions (high AM >= 0.65, WT-like mean score >= cut + 0.1)
-    disc = pos_df[(pos_df["mean_am"] >= 0.65) & (pos_df["mean_score"] >= cut + 0.10)]
+    # Highlight high-AM positions that remain WT-like (candidate non-destabilizing / assay-blind functional sites)
+    disc = pos_df[(pos_df["mean_am"] >= 0.65) & (pos_df["mean_score"] >= cut + 0.10) & (pos_df["mean_score"] <= 1.35)]
     if not disc.empty:
         ax_r.scatter(
             disc["position"],
@@ -717,7 +1051,7 @@ def plot_vep_predictors(
             color="#7c3aed",
             s=18,
             zorder=5,
-            label=f"High AM + WT abundance (n={len(disc)} pos; candidate non-destabilizing functional sites)",
+            label=f"High AM + WT-like score (n={len(disc)} pos; candidate orthogonal functional sites)",
         )
 
     lines = l1 + l2
@@ -727,7 +1061,7 @@ def plot_vep_predictors(
         lines.append(h[-1])
         labels.append(lb[-1])
     ax_p.legend(lines, labels, loc="lower left", frameon=True, fontsize=8)
-    ax_p.set_title(f"{gene} — Positional Abundance vs. AlphaMissense (Highlighting Non-Destabilizing Functional Sites)")
+    ax_p.set_title(f"{gene} — Positional Score vs. AlphaMissense Across Domains")
 
     fig.suptitle(f"{gene} — Comparison with Variant Effect Predictors (AlphaMissense & REVEL)", fontsize=12.5, fontweight="bold", y=0.99)
     res = _save_fig(fig, out_dir / "05_vep_predictors")
@@ -736,8 +1070,32 @@ def plot_vep_predictors(
 
 
 # ---------------------------------------------------------------------------
-# 6. Structure–Function Analysis & Static 3D Projection
+# 6. Structure–Function Analysis & Full-Row Shaded 3D Ribbon Projections
 # ---------------------------------------------------------------------------
+
+
+def _make_score_color_fn(pos_df: pd.DataFrame, wt_center: float = 1.0):
+    import matplotlib
+    from matplotlib.colors import TwoSlopeNorm
+
+    finite_s = pos_df["mean_score"].dropna()
+    vmin = max(0.0, min(0.45, float(np.percentile(finite_s, 3)))) if len(finite_s) else 0.3
+    vmax = max(1.45, min(2.35, float(np.percentile(finite_s, 97)))) if len(finite_s) else 1.6
+    if vmin >= wt_center:
+        vmin = wt_center - 0.5
+    if vmax <= wt_center:
+        vmax = wt_center + 0.5
+    norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
+    cmap = matplotlib.colormaps[FOWLER_CMAP]
+    score_map = pos_df.set_index("position")["mean_score"].to_dict()
+
+    def _fn(pos: int, _row: Any) -> tuple[float, float, float, float]:
+        val = score_map.get(pos, np.nan)
+        if val is None or not np.isfinite(val):
+            return (0.82, 0.85, 0.89, 1.0)
+        return tuple(float(c) for c in cmap(norm(float(val))))
+
+    return _fn, cmap, norm
 
 
 def plot_structure_function(
@@ -748,17 +1106,18 @@ def plot_structure_function(
     out_dir: Path,
     *,
     wt_center: float = 1.0,
+    focus_range: tuple[int, int] | None = None,
 ) -> dict[str, str]:
-    matplotlib, plt = _setup_style()
-    from matplotlib.colors import TwoSlopeNorm
+    _, plt = _setup_style()
+    from matplotlib.cm import ScalarMappable
 
-    fig = plt.figure(figsize=(14.0, 9.0))
-    gs = fig.add_gridspec(2, 3, hspace=0.35, wspace=0.28)
-
+    fig = plt.figure(figsize=(15.4, 12.6))
+    gs = fig.add_gridspec(3, 1, height_ratios=[0.95, 1.65, 0.85], hspace=0.36)
+    row1_gs = gs[0].subgridspec(1, 3, wspace=0.40)
     p = pos_df.dropna(subset=["mean_score"]).copy()
 
-    # Panel A: Score vs RSA colored by pLDDT
-    ax1 = fig.add_subplot(gs[0, 0])
+    # Row 1: Burial scatter, structural feature stratification, domain boxplots
+    ax1 = fig.add_subplot(row1_gs[0, 0])
     sub_rsa = p.dropna(subset=["rsa", "plddt"])
     if not sub_rsa.empty:
         sc_p = ax1.scatter(
@@ -773,25 +1132,24 @@ def plot_structure_function(
             edgecolors="none",
         )
         fig.colorbar(sc_p, ax=ax1, label="pLDDT", pad=0.02, shrink=0.85)
-        ax1.axvline(0.20, color="#dc2626", ls="--", lw=1.0, alpha=0.8)
+        ax1.axvline(0.20, color="#1d4ed8", ls="--", lw=1.0, alpha=0.8)
         rho = struct_stats.get("spearman_score_vs_rsa")
         if rho is not None:
             ax1.text(
                 0.97,
-                0.05,
+                0.95,
                 f"Spearman ρ = {rho:.3f}",
                 transform=ax1.transAxes,
                 ha="right",
-                va="bottom",
+                va="top",
                 fontsize=8.3,
                 bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cbd5e1", alpha=0.9),
             )
     ax1.set_xlabel("Relative Solvent Accessibility (RSA)")
     ax1.set_ylabel("Positional mean score")
-    ax1.set_title("Burial vs. Abundance Tolerance")
+    ax1.set_title("Burial vs. Score")
 
-    # Panel B: Buried vs Exposed & Ordered vs Disordered & Secondary Structure
-    ax2 = fig.add_subplot(gs[0, 1])
+    ax2 = fig.add_subplot(row1_gs[0, 1])
     cat_boxes, cat_lbls, cat_cols = [], [], []
     for col_name, val, lbl, c_hex in [
         ("burial_class", "buried", "Buried", "#dc2626"),
@@ -821,8 +1179,7 @@ def plot_structure_function(
     ax2.set_ylabel("Positional mean score")
     ax2.set_title("Structural Feature Stratification")
 
-    # Panel C: Domain-level boxplots
-    ax3 = fig.add_subplot(gs[0, 2])
+    ax3 = fig.add_subplot(row1_gs[0, 2])
     dom_groups = [(str(d), g["mean_score"].dropna().to_numpy(dtype=float)) for d, g in p.groupby("domain")]
     dom_groups = [(d, v) for d, v in dom_groups if len(v) >= 3]
     if dom_groups:
@@ -845,76 +1202,68 @@ def plot_structure_function(
     ax3.set_xlabel("Positional mean score")
     ax3.set_title("Tolerance by Protein Domain")
 
-    # Panels D & E (bottom row): 2 orthogonal 3D C-alpha backbone projections colored by mean score
+    # Row 2 (FULL DEDICATED ROW): Large shaded 3D RIBBON protein structures (Fowler Lab Blue=LoF / Red=GoF)
     if atom_df is not None and not atom_df.empty:
-        ca = atom_df[atom_df["atom_name"] == "CA"].sort_values("position").copy()
-        score_map = pos_df.set_index("position")["mean_score"].to_dict()
-        plddt_map = pos_df.set_index("position")["plddt"].to_dict()
-        ca["score"] = ca["position"].map(score_map)
-        ca["plddt"] = ca["position"].map(plddt_map)
-        # Focus 3D view on ordered core if mostly disordered tails exist, else full protein
-        ordered_ca = ca[ca["plddt"] >= 60.0]
-        view_ca = ordered_ca if len(ordered_ca) >= 40 else ca
+        color_fn, cmap, norm = _make_score_color_fn(pos_df, wt_center=wt_center)
+        sub_row2 = gs[1].subgridspec(1, 2, wspace=0.05)
 
-        finite_s = view_ca["score"].dropna()
-        vmin = max(0.0, min(0.4, float(np.percentile(finite_s, 3)))) if len(finite_s) else 0.3
-        vmax = max(1.35, min(2.0, float(np.percentile(finite_s, 97)))) if len(finite_s) else 1.5
-        if vmin >= wt_center:
-            vmin = wt_center - 0.5
-        if vmax <= wt_center:
-            vmax = wt_center + 0.5
-        norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
-        cmap = matplotlib.colormaps["RdBu"]
+        ax3d_1 = fig.add_subplot(sub_row2[0, 0], projection="3d")
+        ax3d_2 = fig.add_subplot(sub_row2[0, 1], projection="3d")
 
-        views = [(20, 35, "3D Projection (Front View, pLDDT ≥ 60)"), (20, 125, "3D Projection (+90° Rotated View)")]
-        for v_idx, (elev, azim, vtitle) in enumerate(views):
-            ax3d = fig.add_subplot(gs[1, v_idx], projection="3d")
-            xyz = view_ca[["x", "y", "z"]].to_numpy(dtype=float)
-            ax3d.plot(xyz[:, 0], xyz[:, 1], xyz[:, 2], color="#cbd5e1", lw=1.0, alpha=0.65)
-            has_s = view_ca["score"].notna().to_numpy()
-            if np.any(~has_s):
-                ax3d.scatter(
-                    xyz[~has_s, 0], xyz[~has_s, 1], xyz[~has_s, 2], color="#e2e8f0", s=16, alpha=0.5, depthshade=True
-                )
-            sc3 = ax3d.scatter(
-                xyz[has_s, 0],
-                xyz[has_s, 1],
-                xyz[has_s, 2],
-                c=view_ca.loc[has_s, "score"],
-                cmap=cmap,
-                norm=norm,
-                s=28,
-                edgecolors="#1e293b",
-                linewidths=0.15,
-                depthshade=True,
+        if focus_range:
+            lbl1 = f"{gene} Ribbon — Focused Domain (aa {focus_range[0]}–{focus_range[1]}, Front)"
+            lbl2 = f"{gene} Ribbon — Focused Domain (+90° Rotated)"
+            render_ribbon_structure(
+                ax3d_1, atom_df, pos_df, color_fn, pos_range=focus_range, min_plddt=None, elev=18, azim=35, title=lbl1
             )
-            ax3d.view_init(elev=elev, azim=azim)
-            ax3d.set_axis_off()
-            ax3d.set_title(vtitle, fontsize=9.5)
-            if v_idx == 1:
-                fig.colorbar(sc3, ax=ax3d, label="Positional mean score", shrink=0.70, pad=0.02)
+            render_ribbon_structure(
+                ax3d_2, atom_df, pos_df, color_fn, pos_range=focus_range, min_plddt=None, elev=18, azim=125, title=lbl2
+            )
+        else:
+            render_ribbon_structure(
+                ax3d_1, atom_df, pos_df, color_fn, min_plddt=60.0, elev=20, azim=35, title=f"{gene} 3D Ribbon (Ordered Domains, Front)"
+            )
+            render_ribbon_structure(
+                ax3d_2, atom_df, pos_df, color_fn, min_plddt=60.0, elev=20, azim=125, title=f"{gene} 3D Ribbon (+90° Rotated)"
+            )
 
-        # Panel F: Most intolerant residues bar chart
-        ax_top = fig.add_subplot(gs[1, 2])
-        intol = p.sort_values("mean_score").head(15)
-        if not intol.empty:
-            lbls = [
-                f"{r.wt_aa}{int(r.position)} ({'B' if r.burial_class == 'buried' else 'E'})"
-                for r in intol.itertuples(index=False)
-            ]
-            ax_top.barh(lbls[::-1], intol["mean_score"].to_numpy()[::-1], color="#dc2626", alpha=0.8)
-            ax_top.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
-            ax_top.set_xlabel("Positional mean score")
-            ax_top.set_title("Top 15 Most Destabilizing Positions\n(B = buried, E = exposed)")
+        sm = ScalarMappable(norm=norm, cmap=cmap)
+        sm.set_array([])
+        cax = fig.add_axes([0.92, 0.34, 0.014, 0.30])
+        cb = fig.colorbar(sm, cax=cax)
+        cb.set_label("Positional mean score\n(Blue = LoF · Red = GoF)", fontsize=8.8)
 
-    fig.suptitle(f"{gene} — Structure–Function Analysis & 3D Score Projection", fontsize=12.5, fontweight="bold", y=0.98)
+    # Row 3: Most-shifted positions (both reduced [Blue] and increased [Red])
+    row3_gs = gs[2].subgridspec(1, 2, width_ratios=[1.0, 1.45], wspace=0.34)
+    ax_lo = fig.add_subplot(row3_gs[0, 0])
+    low_pos = p.sort_values("mean_score").head(10)
+    if not low_pos.empty:
+        lbls = [f"{r.wt_aa}{int(r.position)} ({'B' if r.burial_class == 'buried' else 'E'})" for r in low_pos.itertuples(index=False)]
+        ax_lo.barh(lbls[::-1], low_pos["mean_score"].to_numpy()[::-1], color="#1d4ed8", alpha=0.82)
+        ax_lo.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
+        ax_lo.set_xlabel("Mean score")
+        ax_lo.set_title("Lowest-Scoring Positions (Blue = LoF)")
+
+    ax_hi = fig.add_subplot(row3_gs[0, 1])
+    hi_pos = p.sort_values("mean_score", ascending=False).head(12)
+    if not hi_pos.empty:
+        lbls = [
+            f"{r.wt_aa}{int(r.position)} ({str(r.domain).split()[0]}, {'B' if r.burial_class == 'buried' else 'E'})"
+            for r in hi_pos.itertuples(index=False)
+        ]
+        ax_hi.barh(lbls[::-1], hi_pos["mean_score"].to_numpy()[::-1], color="#dc2626", alpha=0.82)
+        ax_hi.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
+        ax_hi.set_xlabel("Mean score")
+        ax_hi.set_title("Highest-Scoring Positions (Red = GoF / Elevated Signal)")
+
+    fig.suptitle(f"{gene} — Structure–Function Analysis & 3D Ribbon Projection (Blue = LoF, Red = GoF)", fontsize=13.0, fontweight="bold", y=0.985)
     res = _save_fig(fig, out_dir / "06_structure_function")
     plt.close(fig)
     return res
 
 
 # ---------------------------------------------------------------------------
-# 7. Position Clustering & Interpretation
+# 7. Hierarchical Position Clustering (Top Cluster Bar + Dendrogram + n-Many Cluster Ribbons!)
 # ---------------------------------------------------------------------------
 
 
@@ -925,115 +1274,199 @@ def plot_position_clustering(
     gene: str,
     out_dir: Path,
     *,
+    atom_df: pd.DataFrame | None = None,
     wt_center: float = 1.0,
+    focus_range: tuple[int, int] | None = None,
 ) -> dict[str, str]:
     matplotlib, plt = _setup_style()
-    from matplotlib.colors import TwoSlopeNorm
-
-    fig = plt.figure(figsize=(14.2, 8.8))
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], hspace=0.38, wspace=0.28)
+    from matplotlib.colors import ListedColormap, TwoSlopeNorm
+    from scipy.cluster.hierarchy import leaves_list
 
     k = clustering.optimal_k
-    cluster_colors = [
-        "#b91c1c",
-        "#ea580c",
-        "#d97706",
-        "#0d9488",
-        "#2563eb",
-        "#7c3aed",
-        "#db2777",
-        "#475569",
-    ][:k]
+    cluster_colors = get_cluster_colors(k)
+    has_struct = atom_df is not None and not atom_df.empty
 
-    # Panel A: Cluster mean 20-AA substitution profile heatmap
-    ax1 = fig.add_subplot(gs[0, 0])
+    fig_h = 14.5 if has_struct else 10.2
+    fig = plt.figure(figsize=(15.5, fig_h))
+    if has_struct:
+        outer = fig.add_gridspec(3, 1, height_ratios=[1.30, 1.05, 1.25], hspace=0.34)
+    else:
+        outer = fig.add_gridspec(2, 1, height_ratios=[1.35, 1.10], hspace=0.34)
+
+    # ---------------- ROW 1: Cluster Annotation Bar ON TOP + Hierarchical Clustered Position x 20-AA Heatmap ----------------
+    row1 = outer[0].subgridspec(2, 1, height_ratios=[0.20, 1.65], hspace=0.04)
+
     assign = clustering.position_assignments.set_index("position")
     raw_mat = clustering.profile_matrix
+
+    # Order positions cleanly by cluster_id (C1..Ck), and within each cluster by dendrogram leaf order!
+    leaf_order = leaves_list(clustering.linkage_matrix)
+    leaf_pos = raw_mat.index.to_numpy(dtype=int)[leaf_order]
+    ordered_pos: list[int] = []
+    ordered_cid: list[int] = []
+    for cid in range(1, k + 1):
+        c_pos = [p for p in leaf_pos if int(assign.loc[p, "cluster_id"]) == cid]
+        ordered_pos.extend(c_pos)
+        ordered_cid.extend([cid] * len(c_pos))
+
+    ordered_mat = raw_mat.loc[ordered_pos].to_numpy(dtype=float).T  # (20, N_pos)
+    finite_v = ordered_mat[np.isfinite(ordered_mat)]
+    vmin = max(0.0, min(0.40, float(np.percentile(finite_v, 2)))) if len(finite_v) else 0.3
+    vmax = max(1.45, min(2.35, float(np.percentile(finite_v, 98)))) if len(finite_v) else 1.6
+    if vmin >= wt_center:
+        vmin = wt_center - 0.5
+    if vmax <= wt_center:
+        vmax = wt_center + 0.5
+    norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
+    hm_cmap = matplotlib.colormaps[FOWLER_CMAP].with_extremes(bad="#f1f5f9")
+
+    # Top cluster annotation bar (unique color per cluster annotated right on top!)
+    ax_bar = fig.add_subplot(row1[0])
+    c_arr = np.array(ordered_cid, dtype=int)[None, :] - 1
+    bar_cmap = ListedColormap(cluster_colors)
+    ax_bar.imshow(c_arr, aspect="auto", cmap=bar_cmap, vmin=0, vmax=k - 1, interpolation="nearest")
+    # Draw crisp white dividers and centered cluster ID labels on top bar
+    cursor = 0
+    for s in clustering.cluster_summaries:
+        cnt = s.n_positions
+        if cnt > 0:
+            mid = cursor + cnt / 2.0 - 0.5
+            ax_bar.text(
+                mid,
+                0.0,
+                f"C{s.cluster_id} (n={cnt})" if cnt >= 24 else f"C{s.cluster_id}",
+                ha="center",
+                va="center",
+                color="white",
+                fontsize=8.2,
+                fontweight="bold",
+            )
+            if cursor > 0:
+                ax_bar.axvline(cursor - 0.5, color="white", lw=1.6)
+            cursor += cnt
+    ax_bar.set_yticks([])
+    ax_bar.set_xticks([])
+    ax_bar.set_ylabel("Cluster", rotation=0, ha="right", va="center", fontsize=8.5, fontweight="bold")
+    sil_k = clustering.silhouette_by_k.get(k)
+    ax_bar.set_title(
+        f"Hierarchical Clustering (Ward Linkage, k = {k}, silhouette = {sil_k:.3f}) — Positions Ordered by Cluster",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=6,
+    )
+    for sp in ax_bar.spines.values():
+        sp.set_visible(False)
+
+    # Clustered 20-AA substitution profile heatmap below bar
+    ax_hm = fig.add_subplot(row1[1], sharex=ax_bar)
+    im_hm = ax_hm.imshow(ordered_mat, aspect="auto", cmap=hm_cmap, norm=norm, interpolation="nearest")
+    cursor = 0
+    for s in clustering.cluster_summaries[:-1]:
+        cursor += s.n_positions
+        ax_hm.axvline(cursor - 0.5, color="#0f172a", lw=1.2)
+    ax_hm.set_yticks(range(len(AA_ORDER)))
+    ax_hm.set_yticklabels(AA_ORDER, fontsize=7.6)
+    ax_hm.set_ylabel("Mutant AA")
+    ax_hm.set_xlabel(f"Clustered protein positions (N = {len(ordered_pos)} positions with ≥5 missense scored)")
+    ax_hm.set_xticks([])
+
+    cax_hm = fig.add_axes([0.92, 0.70, 0.013, 0.22])
+    cb_hm = fig.colorbar(im_hm, cax=cax_hm)
+    cb_hm.set_label("Score\n(Blue=LoF, Red=GoF)", fontsize=8.2)
+
+    # ---------------- ROW 2: Cluster Mean Profiles + Linear Sequence Distribution ----------------
+    row2 = outer[1].subgridspec(1, 2, wspace=0.25)
+
+    ax_prof = fig.add_subplot(row2[0, 0])
     prof_rows = []
     prof_lbls = []
     for s in clustering.cluster_summaries:
         pos_in_c = assign.index[assign["cluster_id"] == s.cluster_id]
         prof_rows.append(raw_mat.loc[pos_in_c].mean(axis=0).to_numpy(dtype=float))
-        prof_lbls.append(f"C{s.cluster_id} (n={s.n_positions}): {s.label[:28]}")
+        prof_lbls.append(f"C{s.cluster_id} (n={s.n_positions}): {s.label}")
     prof_arr = np.vstack(prof_rows)
-    finite_v = prof_arr[np.isfinite(prof_arr)]
-    vmin = max(0.1, min(0.45, float(np.nanmin(finite_v)))) if len(finite_v) else 0.3
-    vmax = max(1.3, min(2.6, float(np.nanmax(finite_v)))) if len(finite_v) else 1.5
-    if vmin >= wt_center:
-        vmin = wt_center - 0.4
-    if vmax <= wt_center:
-        vmax = wt_center + 0.4
-    norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
-    im = ax1.imshow(prof_arr, aspect="auto", cmap="RdBu", norm=norm)
-    ax1.set_xticks(range(len(AA_ORDER)))
-    ax1.set_xticklabels(AA_ORDER, fontsize=8.5)
-    ax1.set_yticks(range(k))
-    ax1.set_yticklabels(prof_lbls, fontsize=8)
-    ax1.set_xlabel("Mutant amino acid (biochemical order)")
-    ax1.set_title(f"Cluster Mean Substitution Profiles (Ward, k={k})")
-    fig.colorbar(im, ax=ax1, label="Mean score", pad=0.02, shrink=0.85)
+    ax_prof.imshow(prof_arr, aspect="auto", cmap=FOWLER_CMAP, norm=norm)
+    ax_prof.set_xticks(range(len(AA_ORDER)))
+    ax_prof.set_xticklabels(AA_ORDER, fontsize=8.5)
+    ax_prof.set_yticks(range(k))
+    ax_prof.set_yticklabels(prof_lbls, fontsize=8.2)
+    for idx_y, tick_lbl in enumerate(ax_prof.get_yticklabels()):
+        tick_lbl.set_color(cluster_colors[idx_y])
+        tick_lbl.set_fontweight("bold")
+    ax_prof.set_xlabel("Mutant amino acid (biochemical order)")
+    ax_prof.set_title("Cluster Mean Substitution Profiles")
 
-    # Panel B: 2D PCA of position profiles colored by cluster
-    ax2 = fig.add_subplot(gs[0, 1])
-    for s in clustering.cluster_summaries:
-        sub = clustering.position_assignments[clustering.position_assignments["cluster_id"] == s.cluster_id]
-        ax2.scatter(
-            sub["pc1"],
-            sub["pc2"],
-            s=24,
-            alpha=0.8,
-            color=cluster_colors[s.cluster_id - 1],
-            label=f"C{s.cluster_id}: {s.label[:32]}",
-            edgecolors="white",
-            linewidths=0.3,
-        )
-    ax2.set_xlabel("PC1 (substitution profile)")
-    ax2.set_ylabel("PC2 (substitution profile)")
-    sil_k = clustering.silhouette_by_k.get(k)
-    ax2.set_title(f"Position Profile PCA (silhouette = {sil_k:.3f})" if sil_k is not None else "Position Profile PCA")
-    ax2.legend(loc="best", fontsize=7.5, frameon=True)
-
-    # Panel C: Structural & VEP enrichment across clusters
-    ax3 = fig.add_subplot(gs[1, 0])
-    x_pos = np.arange(k)
-    w = 0.25
-    bur_vals = [100.0 * (s.frac_buried or 0.0) for s in clustering.cluster_summaries]
-    am_vals = [100.0 * (s.mean_alphamissense or 0.0) for s in clustering.cluster_summaries]
-    plddt_vals = [s.mean_plddt or 0.0 for s in clustering.cluster_summaries]
-    ax3.bar(x_pos - w, bur_vals, width=w, color="#dc2626", alpha=0.8, label="% Buried (RSA<0.2)")
-    ax3.bar(x_pos, am_vals, width=w, color="#7c3aed", alpha=0.8, label="Mean AlphaMissense (×100)")
-    ax3.bar(x_pos + w, plddt_vals, width=w, color="#0d9488", alpha=0.8, label="Mean pLDDT")
-    ax3.set_xticks(x_pos)
-    ax3.set_xticklabels([f"C{s.cluster_id}\n(n={s.n_positions})" for s in clustering.cluster_summaries])
-    ax3.set_ylim(0, 112)
-    ax3.set_ylabel("Percentage / Score (0–100)")
-    ax3.set_title("Structural & Pathogenicity Enrichment per Cluster")
-    ax3.legend(loc="upper right", frameon=True, fontsize=8)
-
-    # Panel D: Cluster map along linear protein sequence + domains
-    ax4 = fig.add_subplot(gs[1, 1])
+    ax_seq = fig.add_subplot(row2[0, 1])
     dpal = _domain_palette(domains)
     for d in domains:
-        ax4.axvspan(int(d["start"]), int(d["end"]), color=dpal.get(d["name"], "#cbd5e1"), alpha=0.16)
+        ax_seq.axvspan(int(d["start"]), int(d["end"]), color=dpal.get(d["name"], "#cbd5e1"), alpha=0.14)
     merged = clustering.position_assignments.merge(pos_df[["position", "mean_score"]], on="position", how="left")
     for s in clustering.cluster_summaries:
         sub = merged[merged["cluster_id"] == s.cluster_id]
-        ax4.scatter(
+        ax_seq.scatter(
             sub["position"],
             sub["mean_score"],
             color=cluster_colors[s.cluster_id - 1],
-            s=18,
-            alpha=0.85,
-            label=f"C{s.cluster_id}",
+            s=20,
+            alpha=0.88,
+            edgecolors="white",
+            linewidths=0.25,
+            label=f"C{s.cluster_id} (bur={100*(s.frac_buried or 0):.0f}%, AM={s.mean_alphamissense or 0:.2f})",
         )
-    ax4.axhline(wt_center, color="#0f172a", ls=":", lw=1.0)
-    ax4.set_xlim(1, int(pos_df["position"].max()))
-    ax4.set_xlabel("Residue position")
-    ax4.set_ylabel("Positional mean score")
-    ax4.set_title("Linear Sequence Distribution of Position Clusters")
-    ax4.legend(ncol=min(k, 4), loc="lower right", frameon=True, fontsize=7.8)
+    ax_seq.axhline(wt_center, color="#0f172a", ls=":", lw=1.0)
+    ax_seq.set_xlim(1, int(pos_df["position"].max()))
+    ax_seq.set_xlabel("Residue position")
+    ax_seq.set_ylabel("Positional mean score")
+    ax_seq.set_title("Linear Sequence Map of Position Clusters")
+    ax_seq.legend(loc="upper left", frameon=True, fontsize=7.5)
 
-    fig.suptitle(f"{gene} — Position Substitution-Profile Clustering & Interpretation", fontsize=12.5, fontweight="bold", y=0.99)
+    # ---------------- ROW 3: n-Many Individual 3D Ribbon Structures (One per Cluster!) ----------------
+    if has_struct:
+        row3 = outer[2].subgridspec(1, k, wspace=0.04)
+        from matplotlib.colors import to_rgba
+
+        for s in clustering.cluster_summaries:
+            cid = s.cluster_id
+            ax3d = fig.add_subplot(row3[0, cid - 1], projection="3d")
+            c_positions = set(assign.index[assign["cluster_id"] == cid].astype(int))
+            hi_rgba = to_rgba(cluster_colors[cid - 1], alpha=1.0)
+            bg_rgba = (0.86, 0.88, 0.91, 0.42)
+
+            def _make_c_fn(pos_set: set[int], fg: tuple[float, ...], bg: tuple[float, ...]):
+                def _fn(pos: int, _row: Any):
+                    return fg if pos in pos_set else bg
+                return _fn
+
+            # Choose best zoom range for this cluster (if >=70% of cluster sits inside focus_range, zoom to focus_range!)
+            use_range = None
+            if focus_range and c_positions:
+                in_focus = sum(1 for p in c_positions if focus_range[0] <= p <= focus_range[1])
+                if in_focus / len(c_positions) >= 0.65:
+                    use_range = focus_range
+
+            import textwrap
+
+            wrapped_lbl = "\n".join(textwrap.wrap(s.label, width=22))
+            render_ribbon_structure(
+                ax3d,
+                atom_df,
+                pos_df,
+                _make_c_fn(c_positions, hi_rgba, bg_rgba),
+                pos_range=use_range,
+                min_plddt=None if use_range else 60.0,
+                elev=18,
+                azim=40,
+                title=f"C{cid} (n={s.n_positions})\n{wrapped_lbl}",
+            )
+            ax3d.title.set_color(cluster_colors[cid - 1])
+            ax3d.title.set_fontsize(8.6)
+
+    fig.suptitle(
+        f"{gene} — Hierarchical Position Clustering (Ward Linkage) & Per-Cluster 3D Ribbon Maps",
+        fontsize=13.0,
+        fontweight="bold",
+        y=0.992,
+    )
     res = _save_fig(fig, out_dir / "07_position_clustering")
     plt.close(fig)
     return res

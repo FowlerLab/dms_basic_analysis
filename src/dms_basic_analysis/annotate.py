@@ -530,6 +530,10 @@ query GeneVariants($geneSymbol: String!, $dataset: DatasetId!, $refGenome: Refer
         an
         ac_hom
       }
+      in_silico_predictors {
+        id
+        value
+      }
     }
     clinvar_variants {
       variant_id
@@ -581,7 +585,15 @@ def fetch_gnomad_gene_data(
 
     # Parse gnomAD population missense variants (strictly missense_variant consequence)
     gn_rows: list[dict[str, Any]] = []
+    gnomad_spliceai_by_vid: dict[str, float] = {}
     for v in gdata.get("variants") or []:
+        vid_str = str(v.get("variant_id") or "")
+        for pred in v.get("in_silico_predictors") or []:
+            if pred.get("id") == "spliceai_ds_max" and pred.get("value") not in (None, ""):
+                try:
+                    gnomad_spliceai_by_vid[vid_str] = float(pred["value"])
+                except (ValueError, TypeError):
+                    pass
         cons = str(v.get("consequence") or "").lower()
         if cons and "missense" not in cons:
             continue
@@ -648,6 +660,7 @@ def fetch_gnomad_gene_data(
                 "clinvar_class": classify_clinvar_significance(csig),
                 "clinvar_stars": stars,
                 "clinvar_review_status": str(cv.get("review_status") or ""),
+                "clinvar_spliceai_ds_max": gnomad_spliceai_by_vid.get(str(cv.get("variant_id") or ""), np.nan),
             }
         )
 
@@ -753,21 +766,132 @@ def _deduplicate_clinvar_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
         "clinvar_class",
         "clinvar_stars",
         "clinvar_review_status",
+        "clinvar_spliceai_ds_max",
     ]
     if not rows:
         return pd.DataFrame(columns=cols)
     df = pd.DataFrame(rows)
+    if "clinvar_spliceai_ds_max" not in df.columns:
+        df["clinvar_spliceai_ds_max"] = np.nan
     # Priority when multiple nucleotide changes map to the same AA substitution:
-    # highest stars first, then P/LP > B/LB > VUS > Conflicting > Other
+    # highest stars first, then P/LP > B/LB > VUS > Conflicting > Other, then having genomic_id
     prio = {"P/LP": 4, "B/LB": 3, "VUS": 2, "Conflicting": 1, "Other": 0}
     df["_prio"] = df["clinvar_class"].map(prio).fillna(0)
+    df["_has_gid"] = df["clinvar_genomic_id"].fillna("").astype(str).str.len().gt(0).astype(int)
     df = (
-        df.sort_values(["clinvar_stars", "_prio"], ascending=[False, False])
+        df.sort_values(["clinvar_stars", "_prio", "_has_gid"], ascending=[False, False, False])
         .drop_duplicates(subset=["variant"], keep="first")
-        .drop(columns=["_prio"])
+        .drop(columns=["_prio", "_has_gid"])
         .reset_index(drop=True)
     )
     return df[cols]
+
+
+def fetch_spliceai_vep(
+    variant_ids: list[str],
+    gene: str,
+    ref_dir: Path,
+) -> dict[str, float]:
+    """Batch-fetch SpliceAI max delta score via Ensembl VEP REST API (?SpliceAI=1) and cache locally."""
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    cache_tsv = ref_dir / f"{gene}_spliceai.tsv"
+    cached: dict[str, float] = {}
+    if cache_tsv.exists():
+        cdf = pd.read_csv(cache_tsv, sep="\t")
+        for r in cdf.itertuples(index=False):
+            if pd.notna(r.spliceai_ds_max):
+                cached[str(r.variant_id)] = float(r.spliceai_ds_max)
+
+    to_fetch = sorted({vid for vid in variant_ids if vid and "-" in vid and vid not in cached})
+    if to_fetch:
+        vep_url = "https://rest.ensembl.org/vep/human/region?SpliceAI=1"
+        for i in range(0, len(to_fetch), 120):
+            batch = to_fetch[i : i + 120]
+            vep_strings = []
+            vid_by_input: dict[str, str] = {}
+            for vid in batch:
+                parts = vid.split("-")
+                if len(parts) != 4:
+                    continue
+                chrom, pos, ref, alt = parts
+                v_str = f"{chrom} {pos} . {ref} {alt} . . ."
+                vep_strings.append(v_str)
+                vid_by_input[v_str] = vid
+            if not vep_strings:
+                continue
+            try:
+                resp = _SESSION.post(
+                    vep_url,
+                    json={"variants": vep_strings},
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    timeout=60,
+                )
+                if resp.status_code == 429:
+                    time.sleep(2.0)
+                    resp = _SESSION.post(
+                        vep_url,
+                        json={"variants": vep_strings},
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                        timeout=60,
+                    )
+                resp.raise_for_status()
+                items = resp.json()
+            except Exception:
+                continue
+            for item in items:
+                inp = str(item.get("input") or "")
+                vid = vid_by_input.get(inp)
+                if not vid:
+                    continue
+                ds_vals: list[float] = []
+                for tc in item.get("transcript_consequences") or []:
+                    sa = tc.get("spliceai")
+                    if isinstance(sa, dict):
+                        sym = str(sa.get("SYMBOL") or "").upper()
+                        if sym and sym != gene.upper():
+                            continue
+                        for k in ("DS_AG", "DS_AL", "DS_DG", "DS_DL"):
+                            if sa.get(k) is not None:
+                                try:
+                                    ds_vals.append(float(sa[k]))
+                                except (ValueError, TypeError):
+                                    pass
+                if ds_vals:
+                    cached[vid] = max(ds_vals)
+            time.sleep(0.25)
+
+        if cached:
+            pd.DataFrame(
+                [{"variant_id": k, "spliceai_ds_max": v} for k, v in sorted(cached.items())]
+            ).to_csv(cache_tsv, sep="\t", index=False)
+
+    return cached
+
+
+def fetch_canonical_pdbs(
+    canonical_pdbs: list[dict[str, Any]],
+    ref_dir: Path,
+) -> list[dict[str, Any]]:
+    """Download/cache requested experimental PDB structures from RCSB PDB."""
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    out: list[dict[str, Any]] = []
+    for item in canonical_pdbs or []:
+        pid = str(item.get("pdb_id") or "").upper().strip()
+        if not pid:
+            continue
+        pdb_file = ref_dir / f"{pid}.pdb"
+        if not pdb_file.exists():
+            try:
+                resp = _SESSION.get(f"https://files.rcsb.org/download/{pid}.pdb", timeout=45)
+                resp.raise_for_status()
+                pdb_file.write_bytes(resp.content)
+            except Exception:
+                continue
+        entry = dict(item)
+        entry["pdb_id"] = pid
+        entry["pdb_path"] = str(pdb_file)
+        out.append(entry)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -780,20 +904,41 @@ def compute_clinvar_metrics(
     *,
     score_col: str = "score_clean",
     min_stars: int = 2,
+    max_spliceai: float = 0.20,
     low_cutoff: float | None = None,
     high_cutoff: float | None = None,
 ) -> dict[str, Any]:
-    """Compute ClinVar P/LP vs B/LB separation (low, high, and two-sided), AUROC, MWU p, and OddsPath."""
+    """Compute ClinVar missense P/LP vs B/LB separation (excluding SpliceAI > max_spliceai), AUROC & OddsPath."""
     mis = df[df["variant_category"] == "missense"].copy()
-    sub = mis[mis["clinvar_stars"].fillna(-1) >= min_stars]
+    if "clinvar_spliceai_ds_max" in mis.columns:
+        sa_vals = pd.to_numeric(mis["clinvar_spliceai_ds_max"], errors="coerce")
+    else:
+        sa_vals = pd.Series(np.nan, index=mis.index, dtype=float)
+    is_splice = sa_vals.notna() & (sa_vals > max_spliceai)
+
+    # Audit SpliceAI-excluded clinical variants
+    sub_all_hi = mis[mis["clinvar_stars"].fillna(-1) >= min_stars]
+    excl_hi = sub_all_hi[is_splice.loc[sub_all_hi.index]]
+    excluded_splice_list = [
+        {
+            "variant": str(r.variant),
+            "clinvar_class": str(r.clinvar_class),
+            "clinvar_stars": int(r.clinvar_stars),
+            "spliceai_ds_max": round(float(r.clinvar_spliceai_ds_max), 3),
+            "score": round(float(getattr(r, score_col)), 3) if pd.notna(getattr(r, score_col)) else None,
+        }
+        for r in excl_hi.itertuples(index=False)
+    ]
+
+    sub = mis[(mis["clinvar_stars"].fillna(-1) >= min_stars) & (~is_splice)]
 
     plp = sub.loc[sub["clinvar_class"] == "P/LP", score_col].dropna()
     blb = sub.loc[sub["clinvar_class"] == "B/LB", score_col].dropna()
     vus = sub.loc[sub["clinvar_class"] == "VUS", score_col].dropna()
     conf = sub.loc[sub["clinvar_class"] == "Conflicting", score_col].dropna()
 
-    # Also compute >=1* counts & medians for context (important when >=2* is sparse)
-    sub1 = mis[mis["clinvar_stars"].fillna(-1) >= 1]
+    # Also compute >=1* counts & medians (SpliceAI-filtered) for context
+    sub1 = mis[(mis["clinvar_stars"].fillna(-1) >= 1) & (~is_splice)]
     plp1 = sub1.loc[sub1["clinvar_class"] == "P/LP", score_col].dropna()
     blb1 = sub1.loc[sub1["clinvar_class"] == "B/LB", score_col].dropna()
     counts_1star = {
@@ -896,6 +1041,9 @@ def compute_clinvar_metrics(
 
     return {
         "min_stars": min_stars,
+        "max_spliceai_cutoff": max_spliceai,
+        "n_excluded_spliceai": int(len(excluded_splice_list)),
+        "excluded_spliceai_variants": excluded_splice_list,
         "effect_direction": direction,
         "n_plp": int(len(plp)),
         "n_blb": int(len(blb)),
@@ -1193,11 +1341,33 @@ def annotate_dataset(
         cv_merged = _deduplicate_clinvar_rows(
             pd.concat(cv_frames, ignore_index=True).to_dict(orient="records")
         )
+        # Enrich ClinVar missense variants with SpliceAI max delta score via Ensembl VEP
+        need_sa_vids = [
+            str(r.clinvar_genomic_id)
+            for r in cv_merged.itertuples(index=False)
+            if str(r.clinvar_genomic_id or "").strip() and pd.isna(r.clinvar_spliceai_ds_max)
+        ]
+        if need_sa_vids:
+            sa_map = fetch_spliceai_vep(need_sa_vids, gene, layout.data_reference)
+            cv_merged["clinvar_spliceai_ds_max"] = [
+                sa_map.get(str(r.clinvar_genomic_id), r.clinvar_spliceai_ds_max)
+                if pd.isna(r.clinvar_spliceai_ds_max)
+                else r.clinvar_spliceai_ds_max
+                for r in cv_merged.itertuples(index=False)
+            ]
+        max_sa = cfg.annotations.clinvar_max_spliceai
+        cv_merged["clinvar_pass_spliceai"] = cv_merged["clinvar_spliceai_ds_max"].isna() | (
+            pd.to_numeric(cv_merged["clinvar_spliceai_ds_max"], errors="coerce") <= max_sa
+        )
         df = df.merge(cv_merged, on="variant", how="left")
     else:
-        for col in ("clinvar_id", "clinvar_sig_raw", "clinvar_class", "clinvar_review_status"):
+        for col in ("clinvar_id", "clinvar_genomic_id", "clinvar_sig_raw", "clinvar_class", "clinvar_review_status"):
             df[col] = ""
         df["clinvar_stars"] = np.nan
+        df["clinvar_spliceai_ds_max"] = np.nan
+        df["clinvar_pass_spliceai"] = True
+
+    canonical_pdbs_downloaded = fetch_canonical_pdbs(cfg.protein.canonical_pdbs, layout.data_reference)
 
     # Structural analysis (RSA, burial, secondary structure, pLDDT)
     struct_res = pd.DataFrame()
@@ -1347,6 +1517,7 @@ def annotate_dataset(
     clinvar_stats = compute_clinvar_metrics(
         df,
         min_stars=cfg.annotations.clinvar_min_stars,
+        max_spliceai=cfg.annotations.clinvar_max_spliceai,
         low_cutoff=low_cutoff,
         high_cutoff=high_cutoff,
     )
@@ -1367,7 +1538,7 @@ def annotate_dataset(
             "pdbs": up_info["pdbs"][:10],
             "function_summary": up_info["function_summary"],
         },
-        "structure": struct_stats,
+        "structure": {**struct_stats, "canonical_pdbs": canonical_pdbs_downloaded},
         "clinvar": clinvar_stats,
         "gnomad": gnomad_stats,
         "vep": vep_stats,

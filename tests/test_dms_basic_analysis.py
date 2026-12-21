@@ -20,6 +20,7 @@ from dms_basic_analysis.clustering import AA_ORDER, cluster_positions
 from dms_basic_analysis.config import AnalysisConfig, ClusteringConfig, FilterConfig, ProjectLayout
 from dms_basic_analysis.plotting import (
     plot_class_and_clinvar_histogram,
+    plot_domain_architecture,
     plot_domain_heatmap,
     plot_gnomad_variants,
     plot_position_clustering,
@@ -178,6 +179,8 @@ def test_outlier_replicate_detection_and_reaggregation() -> None:
 
     assert audit.excluded_replicates == [3]
     assert audit.kept_replicates == [1, 2]
+    assert len(audit.replicate_summary) == 3
+    assert audit.replicate_summary[2]["status"] == "Excluded"
     assert audit.kept_pairwise_pearson_mean is not None
     assert audit.kept_pairwise_pearson_mean > 0.90
     assert audit.synonymous_thresholds is not None
@@ -210,14 +213,16 @@ def test_clinvar_gnomad_vep_parsers_and_metrics() -> None:
             + [1.0 + 0.01 * i for i in range(10)],
             "clinvar_stars": [2] * 10 + [2] * 10 + [np.nan] * 10,
             "clinvar_class": ["P/LP"] * 6 + ["VUS"] * 4 + ["B/LB"] * 6 + ["VUS"] * 4 + [""] * 10,
+            "clinvar_spliceai_ds_max": [0.85] + [0.02] * 19 + [np.nan] * 10,
             "gnomad_af": [0.0] * 10 + [1e-5, 5e-5, 2e-4, 2e-3, 1e-6, 0, 0, 0, 0, 0] + [0.0] * 10,
             "am_pathogenicity": [0.90] * 10 + [0.15] * 6 + [0.85] * 4 + [np.nan] * 10,
             "revel_score": [0.88] * 10 + [0.12] * 6 + [0.82] * 4 + [np.nan] * 10,
         }
     )
 
-    cv = compute_clinvar_metrics(df, min_stars=2, low_cutoff=0.75)
-    assert cv["n_plp"] == 6
+    cv = compute_clinvar_metrics(df, min_stars=2, max_spliceai=0.20, low_cutoff=0.75)
+    assert cv["n_plp"] == 5  # 1 excluded by SpliceAI > 0.20
+    assert cv["n_excluded_spliceai"] == 1
     assert cv["n_blb"] == 6
     assert cv["auroc_plp_vs_blb"] == 1.0
     assert cv["oddspath_pathogenic"] is not None and cv["oddspath_pathogenic"] > 4.0
@@ -299,13 +304,14 @@ def test_structure_clustering_plots_and_report_end_to_end(tmp_path: Path) -> Non
     st_stats = {"projected_pdb": str(proj_pdb), "projected_cif": str(proj_cif), "spearman_score_vs_rsa": 0.65}
 
     figs = {
+        "00_domain_architecture": plot_domain_architecture("TEST", 30, domains, construct_tag="N-term 3xFlag-MCP", out_dir=layout.figures),
         "01_qc_replicates": plot_qc_replicates(raw_df, clean_df, pos_df, audit, domains, "TEST", layout.figures),
         "02_heatmap_domains": plot_domain_heatmap(clean_df, pos_df, domains, "TEST", layout.figures),
         "03_class_clinvar_histogram": plot_class_and_clinvar_histogram(clean_df, cv_stats, "TEST", layout.figures, syn_thresholds=audit.synonymous_thresholds),
         "04_gnomad_human_variants": plot_gnomad_variants(clean_df, gn_stats, "TEST", layout.figures),
         "05_vep_predictors": plot_vep_predictors(clean_df, pos_df, vep_stats, domains, "TEST", layout.figures),
         "06_structure_function": plot_structure_function(pos_df, atom_df, st_stats, "TEST", layout.figures),
-        "07_position_clustering": plot_position_clustering(cl_res, pos_df, domains, "TEST", layout.figures),
+        "07_position_clustering": plot_position_clustering(cl_res, pos_df, domains, "TEST", layout.figures, atom_df=atom_df),
     }
     for key, paths in figs.items():
         assert Path(paths["png"]).exists(), f"Missing PNG for {key}"
@@ -338,3 +344,4 @@ def test_structure_clustering_plots_and_report_end_to_end(tmp_path: Path) -> Non
     assert md_path.exists() and html_path.exists()
     html_txt = html_path.read_text(encoding="utf-8")
     assert "3Dmol" in html_txt and "data:image/png;base64," in html_txt
+    assert "layer-btn" in html_txt and "clinvar" in html_txt

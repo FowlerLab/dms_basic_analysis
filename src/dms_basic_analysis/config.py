@@ -31,6 +31,8 @@ class ProteinConfig:
     pdb_id: str = ""
     pdb_chain: str = "A"
     preferred_structure: str = "alphafold"  # "alphafold" or "pdb"
+    canonical_pdbs: list[dict[str, Any]] = field(default_factory=list)  # e.g. [{"pdb_id": "4MHG", "label": "ETS + DNA (4MHG)", "chain": "A"}]
+    focus_structure_range: list[int] = field(default_factory=list)  # optional [start, end] for zoomed ribbon plots
     custom_domains: list[dict[str, Any]] = field(default_factory=list)
     functional_sites: list[dict[str, Any]] = field(default_factory=list)
 
@@ -70,6 +72,7 @@ class AnnotationConfig:
     """External annotation parameters (ClinVar, gnomAD, VEP, structure)."""
 
     clinvar_min_stars: int = 2
+    clinvar_max_spliceai: float = 0.20
     include_clinvar_1star_summary: bool = True
     fetch_gnomad: bool = True
     fetch_alphamissense: bool = True
