@@ -469,6 +469,8 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
     assert to_mavehgvs_pro("R369W", variant_category="missense") == "p.Arg369Trp"
     assert to_mavehgvs_pro("S2S", variant_category="synonymous") == "p.Ser2="
     assert to_mavehgvs_pro("S2-", variant_category="3nt deletion") == "p.Ser2del"
+    assert to_mavehgvs_pro("E3_T4delinsA", variant_category="3nt deletion") == "p.Glu3_Thr4delinsAla"
+    assert to_mavehgvs_pro("Y38_G39delins*", variant_category="other") == "p.Tyr38_Gly39delinsTer"
     assert to_mavehgvs_pro("Q50*", variant_category="nonsense") == "p.Gln50Ter"
     assert to_mavehgvs_pro("E10fs", variant_category="frameshift") is None
 

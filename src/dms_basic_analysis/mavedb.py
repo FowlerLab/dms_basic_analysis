@@ -21,8 +21,15 @@ DEFAULT_MAVEDB_WEB = "https://www.mavedb.org"
 
 _SINGLE_MISSENSE_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY*])$")
 _SINGLE_DEL_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)-$")
+_RANGE_DEL_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)_([ACDEFGHIKLMNPQRSTVWY])(\d+)del$")
+_DELINS_RE = re.compile(
+    r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)(?:_([ACDEFGHIKLMNPQRSTVWY])(\d+))?delins([ACDEFGHIKLMNPQRSTVWY*]+)$"
+)
 _VALID_MAVEHGVS_PRO_RE = re.compile(
-    r"^(_wt|p\.=|p\.[A-Z][a-z]{2}\d+(?:[A-Z][a-z]{2}|Ter|=|del))$"
+    r"^(_wt|p\.=|"
+    r"p\.[A-Z][a-z]{2}\d+(?:[A-Z][a-z]{2}|Ter|=|del|dup)|"
+    r"p\.[A-Z][a-z]{2}\d+_[A-Z][a-z]{2}\d+(?:del|dup|ins(?:[A-Z][a-z]{2}|Ter)+)|"
+    r"p\.[A-Z][a-z]{2}\d+(?:_[A-Z][a-z]{2}\d+)?delins(?:[A-Z][a-z]{2}|Ter)+)$"
 )
 
 
@@ -69,6 +76,27 @@ def to_mavehgvs_pro(
         wt3 = AA1_TO_3.get(wt)
         if wt3:
             return f"p.{wt3}{pos}del"
+
+    m_rdel = _RANGE_DEL_RE.match(v)
+    if m_rdel:
+        w1, p1, w2, p2 = m_rdel.groups()
+        w1_3, w2_3 = AA1_TO_3.get(w1), AA1_TO_3.get(w2)
+        if w1_3 and w2_3:
+            return f"p.{w1_3}{p1}_{w2_3}{p2}del"
+
+    m_di = _DELINS_RE.match(v)
+    if m_di:
+        w1, p1, w2, p2, ins = m_di.groups()
+        w1_3 = AA1_TO_3.get(w1)
+        ins_parts = ["Ter" if c == "*" else AA1_TO_3.get(c, "") for c in ins]
+        if w1_3 and all(ins_parts):
+            ins3 = "".join(ins_parts)
+            if w2 and p2:
+                w2_3 = AA1_TO_3.get(w2)
+                if w2_3:
+                    return f"p.{w1_3}{p1}_{w2_3}{p2}delins{ins3}"
+            else:
+                return f"p.{w1_3}{p1}delins{ins3}"
 
     if hp:
         hp_norm = hp.replace("*", "Ter")
