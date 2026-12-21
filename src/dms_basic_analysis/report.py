@@ -15,7 +15,13 @@ import pandas as pd
 import yaml
 
 from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
-from dms_basic_analysis.plotting import CLINVAR_COLORS, _domain_palette, get_cluster_colors
+from dms_basic_analysis.palette import (
+    CLINVAR_COLORS,
+    FOWLER_SCORE_STOPS,
+    NEUTRAL_GRAY,
+    get_cluster_colors,
+)
+from dms_basic_analysis.plotting import _domain_palette
 
 
 def _fmt_num(val: Any, decimals: int = 3, suffix: str = "") -> str:
@@ -146,7 +152,7 @@ def generate_report(
             f"| Kept-replicate correlation | Mean Pearson *r* = **{_fmt_num(filter_audit.get('kept_pairwise_pearson_mean'))}** · Spearman *ρ* = **{_fmt_num(filter_audit.get('kept_pairwise_spearman_mean'))}** |",
             f"| Synonymous 2.5–97.5% range | {_fmt_num(low_cut)} – {_fmt_num(high_cut)} (median {_fmt_num(syn_t.get('synonymous_median'))}; {_fmt_num(frac_mis_low, 1, '%')} low / {_fmt_num(frac_mis_high, 1, '%')} high missense) |",
             f"| Structure–function | Score vs RSA *ρ* = **{_fmt_num(st.get('spearman_score_vs_rsa'))}** (*p* = {_fmt_p(st.get('p_score_vs_rsa'))}); Buried med = {_fmt_num(st.get('buried_median_score'))} vs Exposed = {_fmt_num(st.get('exposed_median_score'))} |",
-            f"| ClinVar (≥{cv.get('min_stars', 2)}★ missense, SpliceAI ≤ {sa_cut:.2f}) | {cv.get('n_plp', 0)} P/LP (med {_fmt_num(cv.get('plp_median'))}) vs {cv.get('n_blb', 0)} B/LB (med {_fmt_num(cv.get('blb_median'))}); AUROC = **{_fmt_num(cv.get('auroc_plp_vs_blb') or cv.get('auroc_plp_vs_syn'))}** |",
+            f"| ClinVar (≥{cv.get('min_stars', 1)}★ missense, SpliceAI ≤ {sa_cut:.2f}) | {cv.get('n_plp', 0)} P/LP (med {_fmt_num(cv.get('plp_median'))}) vs {cv.get('n_blb', 0)} B/LB (med {_fmt_num(cv.get('blb_median'))}); AUROC = **{_fmt_num(cv.get('auroc_plp_vs_blb') or cv.get('auroc_plp_vs_syn'))}** |",
             f"| gnomAD v4 missense | {gn.get('n_observed_in_gnomad', 0):,} observed ({_fmt_num(100*(gn.get('frac_observed_in_gnomad') or 0), 1, '%')}); pLI = {_fmt_num((gn.get('constraint') or {}).get('pLI'), 2)}, LOEUF = {_fmt_num((gn.get('constraint') or {}).get('oe_lof_upper'), 2)} |",
             f"| Variant effect predictors | AlphaMissense *ρ* = **{_fmt_num((vep.get('alphamissense') or {}).get('spearman_rho'))}** (n={(vep.get('alphamissense') or {}).get('n', 0):,}); REVEL *ρ* = **{_fmt_num((vep.get('revel') or {}).get('spearman_rho'))}** (n={(vep.get('revel') or {}).get('n', 0):,}) |",
             "",
@@ -323,13 +329,14 @@ def generate_report(
             md.append("")
         md.append(_md_img("07_position_clustering", f"Figure 5. {gene} hierarchical position clustering (Ward linkage) with unique-color cluster bar on top, cluster mean profiles, sequence map, and {k_cl} individual per-cluster 3D ribbon structures."))
 
-    # ---------------- Section 5: Human & Clinical Variants (ClinVar + SpliceAI<=0.2 + gnomAD) ----------------
+    # ---------------- Section 5: Human & Clinical Variants (ClinVar >=1* + Full Inventory + SpliceAI<=0.2 + gnomAD) ----------------
     md.extend(["## 5. Human & Clinical Variants (ClinVar & gnomAD)", ""])
     if narrative.get("clinical_variants_notes"):
         md.append(str(narrative["clinical_variants_notes"]).strip())
         md.append("")
 
-    c1 = cv.get("counts_ge_1star") or {}
+    min_st = int(cv.get("min_stars", 1))
+    c2 = cv.get("counts_ge_2star") or {}
     dir_note = (
         "elevated-signal / gain-of-signal tail (`> syn 97.5%`)"
         if cv.get("effect_direction") == "high"
@@ -339,61 +346,99 @@ def generate_report(
     n_excl_sa = int(cv.get("n_excluded_spliceai") or 0)
     excl_sa_list = cv.get("excluded_spliceai_variants") or []
     sa_excl_note = (
-        f"**{n_excl_sa}** ≥{cv.get('min_stars', 2)}★ missense variant(s) excluded for predicted splicing (`SpliceAI DS_max > {sa_cut:.2f}`): "
-        + ", ".join(f"`{x['variant']}` ({x['clinvar_class']}, DS={x['spliceai_ds_max']})" for x in excl_sa_list[:8])
+        f"**{n_excl_sa}** scored ≥{min_st}★ missense variant(s) excluded for predicted splicing (`SpliceAI DS_max > {sa_cut:.2f}`): "
+        + ", ".join(f"`{x['variant']}` ({x.get('clinvar_sig_exact', x['clinvar_class'])}, {x['clinvar_stars']}★, DS={x['spliceai_ds_max']})" for x in excl_sa_list[:10])
         if n_excl_sa > 0
-        else f"0 ≥{cv.get('min_stars', 2)}★ missense variants exceeded `SpliceAI DS_max > {sa_cut:.2f}`."
+        else f"0 scored ≥{min_st}★ missense variants exceeded `SpliceAI DS_max > {sa_cut:.2f}`."
     )
+
+    # ClinVar gene-wide missense inventory & filtering funnel table
+    inv = cv.get("gene_inventory") or {}
+    inv_rows = inv.get("rows") or []
+    inv_tot = inv.get("totals") or {}
+    md.extend(
+        [
+            f"### ClinVar Missense Inventory & Filtering Pipeline (Primary Filter: ≥{min_st}★, SpliceAI ≤ {sa_cut:.2f})",
+            "",
+            "**Clinical variant filtering steps applied:**",
+            "1. **Consequence filter (strictly missense):** Retain only canonical single-amino-acid missense substitutions matching the canonical UniProt sequence; exclude frameshifts, nonsense, in-frame indels, synonymous, and intronic/UTR records.",
+            f"2. **Review-status filter (≥{min_st}★):** Retain variants with at least {min_st} gold star (assertion criteria provided), excluding 0★ records without criteria ({inv_tot.get('excluded_below_min_stars', 0)} excluded gene-wide).",
+            f"3. **Splicing filter (`SpliceAI DS_max ≤ {sa_cut:.2f}`):** Exclude predicted splice-altering missense variants ([Jaganathan et al., 2019](https://pubmed.ncbi.nlm.nih.gov/30661751/)), because transgenic cDNA assays do not measure pre-mRNA splicing ({inv_tot.get('excluded_spliceai_gt_cutoff', 0)} excluded gene-wide among ≥{min_st}★; {sa_excl_note}).",
+            "4. **Assay overlap:** Intersect passing ClinVar missense variants with quality-filtered variants scored in this DMS dataset.",
+            "",
+        ]
+    )
+    if inv_rows:
+        md.extend(
+            [
+                f"**Gene-wide {gene} ClinVar missense summary (before and after filtering):**",
+                "",
+                f"| ClinVar Category | All ClinVar (Missense) | ≥{min_st}★ Review Status | Passing SpliceAI ≤ {sa_cut:.2f} | Scored in Assay |",
+                "| :--- | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for ir in inv_rows:
+            md.append(
+                f"| {ir['category']} | {ir['total_clinvar_missense']:,} | {ir['ge_min_stars']:,} | "
+                f"{ir['pass_spliceai']:,} | **{ir['scored_in_assay']:,}** |"
+            )
+        if inv_tot:
+            md.append(
+                f"| **Total** | **{inv_tot.get('total_clinvar_missense', 0):,}** | "
+                f"**{inv_tot.get('ge_min_stars', 0):,}** | **{inv_tot.get('pass_spliceai', 0):,}** | "
+                f"**{inv_tot.get('scored_in_assay', 0):,}** |"
+            )
+        md.append("")
 
     md.extend(
         [
-            f"### ClinVar Missense Classification (Strictly Missense, ≥{cv.get('min_stars', 2)}★, SpliceAI ≤ {sa_cut:.2f})",
-            "",
-            f"- **Variant filtering:** Restricted strictly to **single-amino-acid missense variants** (frameshifts, nonsense, and indels excluded) with **SpliceAI DS_max ≤ {sa_cut:.2f}** ([Jaganathan et al., 2019](https://pubmed.ncbi.nlm.nih.gov/30661751/)) to remove likely splice-altering variants that transgenic cDNA assays cannot detect. {sa_excl_note}",
-            f"- **≥{cv.get('min_stars', 2)}★ scored missense variants:** **{cv.get('n_plp', 0)}** P/LP (median {_fmt_num(cv.get('plp_median'))}), "
+            f"- **≥{min_st}★ scored & SpliceAI-filtered missense variants:** **{cv.get('n_plp', 0)}** P/LP (median {_fmt_num(cv.get('plp_median'))}), "
             f"**{cv.get('n_blb', 0)}** B/LB (median {_fmt_num(cv.get('blb_median'))}), "
             f"**{cv.get('n_vus', 0)}** VUS (median {_fmt_num(cv.get('vus_median'))}; "
-            f"{_fmt_num(100*(vus_abn_val or 0), 1, '%') if vus_abn_val is not None else '—'} score in the {dir_note}).",
+            f"{_fmt_num(100*(vus_abn_val or 0), 1, '%') if vus_abn_val is not None else '—'} score in the {dir_note}), "
+            f"and **{cv.get('n_conflicting', 0)}** Conflicting.",
             f"- **Separation & evidence strength ({cv.get('effect_direction', 'low')} direction):** AUROC (P/LP vs B/LB) = **{_fmt_num(cv.get('auroc_plp_vs_blb'))}** "
             f"(P/LP vs synonymous = {_fmt_num(cv.get('auroc_plp_vs_syn'))}), "
             f"Mann-Whitney *p* = {_fmt_p(cv.get('mwu_p_plp_vs_blb'))}, "
             f"sensitivity = {_fmt_num(100*(cv.get('sensitivity_at_syn_cutoff') or 0), 1, '%') if cv.get('sensitivity_at_syn_cutoff') is not None else '—'}, "
             f"specificity = {_fmt_num(100*(cv.get('specificity_at_syn_cutoff') or 0), 1, '%') if cv.get('specificity_at_syn_cutoff') is not None else '—'}, "
             f"OddsPath (Pathogenic) = {_fmt_num(cv.get('oddspath_pathogenic'), 2)} ([Brnich et al., 2019](https://pubmed.ncbi.nlm.nih.gov/31892348/)).",
-            f"- *Secondary context (≥1★ SpliceAI-filtered missense):* {c1.get('P/LP', 0)} P/LP (med {_fmt_num(cv.get('ge_1star_plp_median'))}), "
-            f"{c1.get('B/LB', 0)} B/LB (med {_fmt_num(cv.get('ge_1star_blb_median'))}), "
-            f"{c1.get('VUS', 0)} VUS, {c1.get('Conflicting', 0)} Conflicting "
-            f"(≥1★ AUROC = {_fmt_num(cv.get('ge_1star_auroc_plp_vs_blb'))}, MWU *p* = {_fmt_p(cv.get('ge_1star_mwu_p'))}).",
+            f"- *High-confidence ≥2★ subset (SpliceAI ≤ {sa_cut:.2f}):* {c2.get('P/LP', 0)} P/LP (med {_fmt_num(cv.get('ge_2star_plp_median'))}), "
+            f"{c2.get('B/LB', 0)} B/LB (med {_fmt_num(cv.get('ge_2star_blb_median'))}), "
+            f"{c2.get('VUS', 0)} VUS (≥2★ AUROC = {_fmt_num(cv.get('ge_2star_auroc_plp_vs_blb'))}, MWU *p* = {_fmt_p(cv.get('ge_2star_mwu_p'))}).",
             "",
-            _md_img("03_class_clinvar_histogram", f"Figure 6. {gene} separate per-class assay score histograms with SpliceAI-filtered ClinVar ≥{cv.get('min_stars', 2)}★ missense P/LP (crimson dashed lines) and B/LB (teal dashed lines) overlaid on the missense distribution."),
+            _md_img("03_class_clinvar_histogram", f"Figure 6. {gene} separate per-class assay score histograms with SpliceAI-filtered ClinVar ≥{min_st}★ missense P/LP (rose `#CA7682` / `#E6B1B8` dashed lines) and B/LB (steel blue `#1D7AAB` / `#63A1C4` dashed lines) overlaid on the missense distribution."),
         ]
     )
 
-    # Table of scored ClinVar >=2* P/LP and B/LB missense variants (SpliceAI-filtered) with clickable ClinVar IDs!
+    # Table of scored ClinVar >=min_stars P/LP and B/LB missense variants (SpliceAI-filtered) with clickable ClinVar IDs!
     mis = clean_df[clean_df["variant_category"] == "missense"].copy()
     pass_sa = mis["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in mis.columns else pd.Series(True, index=mis.index)
     cv_ctrl = mis[
-        (mis["clinvar_stars"].fillna(-1) >= cv.get("min_stars", 2))
+        (mis["clinvar_stars"].fillna(-1) >= min_st)
         & pass_sa
         & (mis["clinvar_class"].isin(["P/LP", "B/LB"]))
-    ].sort_values(["clinvar_class", "score_clean"], ascending=[False, False])
+    ].sort_values(["clinvar_class", "clinvar_stars", "score_clean"], ascending=[False, False, False])
     if not cv_ctrl.empty:
         md.extend(
             [
-                f"**Scored ClinVar ≥{cv.get('min_stars', 2)}★ missense controls (SpliceAI ≤ {sa_cut:.2f}):**",
+                f"**Scored ClinVar ≥{min_st}★ missense controls (SpliceAI ≤ {sa_cut:.2f}; showing all P/LP and up to 15 B/LB):**",
                 "",
-                "| Variant | ClinVar Class | Stars | ClinVar Record | Domain | Score | Assay Call | SpliceAI DS_max | AlphaMissense | REVEL | gnomAD AF |",
-                "| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+                "| Variant | ClinVar Classification | Stars | ClinVar Record | Domain | Score | Assay Call | SpliceAI DS_max | AlphaMissense | REVEL | gnomAD AF |",
+                "| :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
-        for r in cv_ctrl.head(25).itertuples(index=False):
+        plp_show = cv_ctrl[cv_ctrl["clinvar_class"] == "P/LP"]
+        blb_show = cv_ctrl[cv_ctrl["clinvar_class"] == "B/LB"].head(15)
+        for r in pd.concat([plp_show, blb_show]).itertuples(index=False):
             cid_s = str(getattr(r, "clinvar_id", "") or "").replace(".0", "")
             cv_url = f"[{cid_s}](https://www.ncbi.nlm.nih.gov/clinvar/variation/{cid_s}/)" if cid_s and cid_s != "nan" else "—"
             af_v = getattr(r, "gnomad_af", 0.0)
             af_s = f"{af_v:.2e}" if (af_v and af_v > 0) else "0"
             sa_v = getattr(r, "clinvar_spliceai_ds_max", None)
+            exact_sig = str(getattr(r, "clinvar_sig_exact", r.clinvar_class))
             md.append(
-                f"| `{r.variant}` | **{r.clinvar_class}** | {int(r.clinvar_stars)}★ | {cv_url} | {getattr(r, 'domain', '—')} | "
+                f"| `{r.variant}` | **{exact_sig}** | {int(r.clinvar_stars)}★ | {cv_url} | {getattr(r, 'domain', '—')} | "
                 f"**{_fmt_num(r.score_clean)}** | {getattr(r, 'classification_clean', '—')} | {_fmt_num(sa_v, 2)} | "
                 f"{_fmt_num(getattr(r, 'am_pathogenicity', None))} | {_fmt_num(getattr(r, 'revel_score', None))} | {af_s} |"
             )
@@ -425,7 +470,7 @@ def generate_report(
             fl = f"{100*t['frac_low']:.1f}%" if t.get("frac_low") is not None else "—"
             md.append(f"| {t['tier']} | {t['n']:,} | {_fmt_num(t['median_score'])} | {fl} |")
         md.append("")
-    md.append(_md_img("04_gnomad_human_variants", f"Figure 7. {gene} scores versus gnomAD v4 allele frequencies (strictly overlaid with SpliceAI-filtered ClinVar ≥{cv.get('min_stars', 2)}★ missense controls) and frequency tiers."))
+    md.append(_md_img("04_gnomad_human_variants", f"Figure 7. {gene} scores versus gnomAD v4 allele frequencies (strictly overlaid with SpliceAI-filtered ClinVar ≥{min_st}★ missense controls) and frequency tiers."))
 
     # ---------------- Section 6: Variant Effect Predictors (AlphaMissense & REVEL) ----------------
     am_s = vep.get("alphamissense") or {}
@@ -555,22 +600,27 @@ def _build_multilayer_3d_viewer_html(
             if 1 <= cid <= len(cl_colors):
                 cluster_color_by_pos[pos_i] = cl_colors[cid - 1]
 
-    # ClinVar >=min_stars (SpliceAI-filtered) missense P/LP & B/LB positions + labels
+    # ClinVar >=min_stars (SpliceAI-filtered) missense P/LP & B/LB positions + exact subcategory colors
     mis = clean_df[clean_df["variant_category"] == "missense"].copy()
-    min_stars = int(cv.get("min_stars", 2))
+    min_stars = int(cv.get("min_stars", 1))
     pass_sa = mis["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in mis.columns else pd.Series(True, index=mis.index)
     cv_hi = mis[(mis["clinvar_stars"].fillna(-1) >= min_stars) & pass_sa]
     plp_res: dict[int, list[str]] = {}
     blb_res: dict[int, list[str]] = {}
+    cv_color_by_pos: dict[int, str] = {}
     for r in cv_hi.itertuples(index=False):
         if pd.isna(r.position):
             continue
         p = int(r.position)
         lbl = f"{r.variant} ({r.score_clean:.2f})"
+        exact = str(getattr(r, "clinvar_sig_exact", r.clinvar_class) or r.clinvar_class)
         if r.clinvar_class == "P/LP":
             plp_res.setdefault(p, []).append(lbl)
+            cv_color_by_pos[p] = CLINVAR_COLORS.get(exact, CLINVAR_COLORS["P/LP"])
         elif r.clinvar_class == "B/LB":
             blb_res.setdefault(p, []).append(lbl)
+            if p not in cv_color_by_pos:
+                cv_color_by_pos[p] = CLINVAR_COLORS.get(exact, CLINVAR_COLORS["B/LB"])
 
     # Zoom buttons for non-linker domains
     zoom_buttons = [{"label": "Full View", "start": None, "end": None}]
@@ -597,15 +647,17 @@ def _build_multilayer_3d_viewer_html(
         "am_by_pos": am_by_pos,
         "dom_color_by_pos": dom_color_by_pos,
         "cluster_color_by_pos": cluster_color_by_pos,
+        "cv_color_by_pos": cv_color_by_pos,
         "plp_res": plp_res,
         "blb_res": blb_res,
+        "score_stops": FOWLER_SCORE_STOPS,
         "wt_center": cfg.assay.wt_expected,
         "legends": {
             "domains": dom_legend,
-            "score": 'Fowler Lab scale: <span class="swatch" style="background:#1d4ed8"></span> Reduced / LoF (&lt;0.6) · <span class="swatch" style="background:#f8fafc;border:1px solid #94a3b8"></span> WT (1.0) · <span class="swatch" style="background:#dc2626"></span> Increased / GoF (&gt;1.6) · <span class="swatch" style="background:#cbd5e1"></span> Unscored',
-            "clinvar": f'<span class="swatch" style="background:{CLINVAR_COLORS["P/LP"]}"></span> ClinVar ≥{min_stars}★ P/LP ({len(plp_res)} sites) · <span class="swatch" style="background:{CLINVAR_COLORS["B/LB"]}"></span> ClinVar ≥{min_stars}★ B/LB ({len(blb_res)} sites)',
+            "score": 'Fowler Lab scale: <span class="swatch" style="background:#176082"></span> Reduced / LoF · <span class="swatch" style="background:#FAF9FA;border:1px solid #A0A0A0"></span> WT (1.0) · <span class="swatch" style="background:#CA7682"></span> / <span class="swatch" style="background:#3A060D"></span> Increased / GoF · <span class="swatch" style="background:#E0E0E0"></span> Unscored',
+            "clinvar": f'<span class="swatch" style="background:{CLINVAR_COLORS["P"]}"></span> Pathogenic / P/LP · <span class="swatch" style="background:{CLINVAR_COLORS["LP"]}"></span> Likely Pathogenic ({len(plp_res)} sites) · <span class="swatch" style="background:{CLINVAR_COLORS["B"]}"></span> Benign / B/LB · <span class="swatch" style="background:{CLINVAR_COLORS["LB"]}"></span> Likely Benign ({len(blb_res)} sites)',
             "clusters": cl_legend or "Cluster assignments unavailable",
-            "am": '<span class="swatch" style="background:#2563eb"></span> Benign (AM ≤ 0.34) · <span class="swatch" style="background:#f59e0b"></span> Ambiguous · <span class="swatch" style="background:#dc2626"></span> Likely Pathogenic (AM ≥ 0.564)',
+            "am": f'<span class="swatch" style="background:{CLINVAR_COLORS["B"]}"></span> Benign (AM ≤ 0.34) · <span class="swatch" style="background:#A0A0A0"></span> Ambiguous · <span class="swatch" style="background:{CLINVAR_COLORS["P"]}"></span> Likely Pathogenic (AM ≥ 0.564)',
         },
     }
 
@@ -654,23 +706,25 @@ def _build_multilayer_3d_viewer_html(
           return parseInt(h.replace("#", ""), 16);
         }}
         function scoreColor(val) {{
-          if (val === undefined || val === null || isNaN(val)) return 0xd1d5db;
+          if (val === undefined || val === null || isNaN(val)) return 0xe0e0e0;
           var wt = DATA.wt_center || 1.0;
+          var stops = DATA.score_stops;
+          var mid = 12;
+          var idx;
           if (val <= wt) {{
             var u = Math.max(0, Math.min(1, (val - 0.35) / Math.max(0.1, wt - 0.35)));
-            var r = Math.round(29 + u * 226), g = Math.round(78 + u * 177), b = Math.round(216 + u * 39);
-            return (r << 16) | (g << 8) | b;
+            idx = Math.round(u * mid);
           }} else {{
-            var u = Math.max(0, Math.min(1, (val - wt) / 1.15));
-            var r = Math.round(255 - u * 35), g = Math.round(255 - u * 217), b = Math.round(255 - u * 217);
-            return (r << 16) | (g << 8) | b;
+            var u = Math.max(0, Math.min(1, (val - wt) / 1.25));
+            idx = Math.round(mid + u * (stops.length - 1 - mid));
           }}
+          return hexToInt(stops[Math.max(0, Math.min(stops.length - 1, idx))]);
         }}
         function amColor(val) {{
-          if (val === undefined || val === null || isNaN(val)) return 0xd1d5db;
-          if (val >= 0.564) return 0xdc2626;
-          if (val <= 0.34) return 0x2563eb;
-          return 0xf59e0b;
+          if (val === undefined || val === null || isNaN(val)) return 0xe0e0e0;
+          if (val >= 0.564) return 0xca7682;
+          if (val <= 0.34) return 0x1d7aab;
+          return 0xa0a0a0;
         }}
 
         function applyStyle() {{
@@ -679,18 +733,16 @@ def _build_multilayer_3d_viewer_html(
           // Base protein ribbon style
           var colorFn = function(atom) {{
             var resi = String(atom.resi);
-            if (currentLayer === "domains") return hexToInt(DATA.dom_color_by_pos[resi] || "#cbd5e1");
-            if (currentLayer === "clusters") return hexToInt(DATA.cluster_color_by_pos[resi] || "#e2e8f0");
+            if (currentLayer === "domains") return hexToInt(DATA.dom_color_by_pos[resi] || "#e0e0e0");
+            if (currentLayer === "clusters") return hexToInt(DATA.cluster_color_by_pos[resi] || "#e0e0e0");
             if (currentLayer === "am") return amColor(DATA.am_by_pos[resi]);
             if (currentLayer === "clinvar") {{
-              if (DATA.plp_res[resi]) return 0xdc2626;
-              if (DATA.blb_res[resi]) return 0x0d9488;
-              return 0xe2e8f0;
+              if (DATA.cv_color_by_pos[resi]) return hexToInt(DATA.cv_color_by_pos[resi]);
+              return 0xe0e0e0;
             }}
             return scoreColor(DATA.score_by_pos[resi]);
           }};
           viewer.setStyle({{}}, {{cartoon: {{colorfunc: colorFn}}}});
-          // Render DNA cleanly when viewing a protein-DNA complex (e.g. PDB 4MHG)
           if (stObj.has_dna) {{
             viewer.setStyle({{resn: ["DA","DT","DG","DC","A","T","G","C"]}}, {{cartoon: {{color: "#475569"}}, stick: {{colorscheme: "grayCarbon", radius: 0.14}}}});
           }}
@@ -698,17 +750,17 @@ def _build_multilayer_3d_viewer_html(
             var plpIds = Object.keys(DATA.plp_res).map(Number);
             var blbIds = Object.keys(DATA.blb_res).map(Number);
             if (plpIds.length) {{
-              viewer.addStyle({{resi: plpIds, hetflag: false}}, {{stick: {{color: "#dc2626", radius: 0.22}}, sphere: {{color: "#dc2626", radius: 0.55}}}});
               plpIds.forEach(function(p) {{
+                var col = DATA.cv_color_by_pos[String(p)] || "#CA7682";
+                viewer.addStyle({{resi: p, hetflag: false}}, {{stick: {{color: col, radius: 0.22}}, sphere: {{color: col, radius: 0.55}}}});
                 var atoms = viewer.selectedAtoms({{resi: p, atom: "CA"}});
-                if (atoms.length) viewer.addLabel(DATA.plp_res[String(p)].join(", "), {{position: atoms[0], backgroundColor: "#dc2626", fontColor: "white", fontSize: 11}});
+                if (atoms.length) viewer.addLabel(DATA.plp_res[String(p)].join(", "), {{position: atoms[0], backgroundColor: col, fontColor: "#1e293b", fontSize: 10.5}});
               }});
             }}
             if (blbIds.length) {{
-              viewer.addStyle({{resi: blbIds, hetflag: false}}, {{stick: {{color: "#0d9488", radius: 0.22}}, sphere: {{color: "#0d9488", radius: 0.55}}}});
               blbIds.forEach(function(p) {{
-                var atoms = viewer.selectedAtoms({{resi: p, atom: "CA"}});
-                if (atoms.length) viewer.addLabel(DATA.blb_res[String(p)].join(", "), {{position: atoms[0], backgroundColor: "#0d9488", fontColor: "white", fontSize: 11}});
+                var col = DATA.cv_color_by_pos[String(p)] || "#1D7AAB";
+                viewer.addStyle({{resi: p, hetflag: false}}, {{stick: {{color: col, radius: 0.20}}, sphere: {{color: col, radius: 0.45}}}});
               }});
             }}
           }}

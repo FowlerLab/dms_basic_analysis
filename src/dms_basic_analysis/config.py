@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -71,9 +71,9 @@ class FilterConfig:
 class AnnotationConfig:
     """External annotation parameters (ClinVar, gnomAD, VEP, structure)."""
 
-    clinvar_min_stars: int = 2
+    clinvar_min_stars: int = 1
     clinvar_max_spliceai: float = 0.20
-    include_clinvar_1star_summary: bool = True
+    include_clinvar_2star_summary: bool = True
     fetch_gnomad: bool = True
     fetch_alphamissense: bool = True
     fetch_revel: bool = True
@@ -130,15 +130,22 @@ class AnalysisConfig:
     def load(cls, path: Path) -> AnalysisConfig:
         with path.open("r", encoding="utf-8") as fh:
             raw = yaml.safe_load(fh) or {}
+
+        def _build(dc_cls: type, section: dict[str, Any] | None) -> Any:
+            if not section:
+                return dc_cls()
+            valid = {f.name for f in fields(dc_cls)}
+            return dc_cls(**{k: v for k, v in section.items() if k in valid})
+
         return cls(
             project_dir=str(raw.get("project_dir", path.parent)),
-            source=SourceConfig(**(raw.get("source") or {})),
-            protein=ProteinConfig(**(raw.get("protein") or {})),
-            assay=AssayConfig(**(raw.get("assay") or {})),
-            filtering=FilterConfig(**(raw.get("filtering") or {})),
-            annotations=AnnotationConfig(**(raw.get("annotations") or {})),
-            clustering=ClusteringConfig(**(raw.get("clustering") or {})),
-            report=ReportConfig(**(raw.get("report") or {})),
+            source=_build(SourceConfig, raw.get("source")),
+            protein=_build(ProteinConfig, raw.get("protein")),
+            assay=_build(AssayConfig, raw.get("assay")),
+            filtering=_build(FilterConfig, raw.get("filtering")),
+            annotations=_build(AnnotationConfig, raw.get("annotations")),
+            clustering=_build(ClusteringConfig, raw.get("clustering")),
+            report=_build(ReportConfig, raw.get("report")),
         )
 
 

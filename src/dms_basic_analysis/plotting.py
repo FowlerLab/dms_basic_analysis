@@ -9,42 +9,16 @@ import numpy as np
 import pandas as pd
 
 from dms_basic_analysis.clustering import AA_ORDER, ClusteringResult
+from dms_basic_analysis.palette import (
+    CLINVAR_COLORS,
+    DOMAIN_PALETTE,
+    NEUTRAL_GRAY,
+    SILVER_GRAY,
+    get_cluster_colors,
+    get_fowler_diverging_cmap,
+)
 from dms_basic_analysis.qc_filter import FilterAudit
 from dms_basic_analysis.ribbon3d import render_ribbon_structure
-
-# Fowler Lab diverging colormap: Blue = Loss-of-Function / Reduced (< WT), White = WT (1.0), Red = Gain-of-Function / Increased (> WT)
-FOWLER_CMAP = "RdBu_r"
-
-# Distinct unique cluster colors (cool-to-warm aligned with ascending cluster mean score C1..C8)
-CLUSTER_PALETTE = [
-    "#1d4ed8",  # C1: deep blue
-    "#0d9488",  # C2: teal
-    "#eab308",  # C3: gold
-    "#f97316",  # C4: orange
-    "#dc2626",  # C5: crimson
-    "#7c3aed",  # C6: purple
-    "#db2777",  # C7: magenta
-    "#475569",  # C8: slate
-]
-
-CLINVAR_COLORS = {
-    "P/LP": "#dc2626",  # crimson
-    "B/LB": "#0d9488",  # teal
-    "VUS": "#94a3b8",   # neutral slate
-}
-
-
-def get_cluster_colors(k: int) -> list[str]:
-    if k <= len(CLUSTER_PALETTE):
-        # Spread across palette nicely for small k
-        if k == 3:
-            return ["#1d4ed8", "#d97706", "#dc2626"]
-        if k == 4:
-            return ["#1d4ed8", "#0d9488", "#f97316", "#dc2626"]
-        if k == 5:
-            return ["#2563eb", "#0d9488", "#eab308", "#f97316", "#dc2626"]
-        return CLUSTER_PALETTE[:k]
-    return [CLUSTER_PALETTE[i % len(CLUSTER_PALETTE)] for i in range(k)]
 
 
 def _save_fig(fig: Any, out_base: Path) -> dict[str, str]:
@@ -82,22 +56,20 @@ def _setup_style() -> tuple[Any, Any]:
 
 
 def _domain_palette(domains: list[dict[str, Any]]) -> dict[str, str]:
-    colors = [
-        "#2563eb",
-        "#d97706",
-        "#0d9488",
-        "#7c3aed",
-        "#dc2626",
-        "#059669",
-        "#db2777",
-        "#4f46e5",
-    ]
-    out: dict[str, str] = {"Unannotated / Linker": "#cbd5e1"}
+    out: dict[str, str] = {"Unannotated / Linker": NEUTRAL_GRAY}
     for idx, d in enumerate(domains):
         name = str(d.get("name", f"Domain {idx+1}"))
         if name not in out:
-            out[name] = colors[idx % len(colors)]
+            out[name] = DOMAIN_PALETTE[idx % len(DOMAIN_PALETTE)]
     return out
+
+
+def _clinvar_exact_color(row: Any, fallback_class: str = "VUS") -> str:
+    """Color individual ClinVar variant by exact P/LP/B/LB subcategory; mixed P/LP -> P, B/LB -> B."""
+    exact = str(getattr(row, "clinvar_sig_exact", "") or "")
+    if exact in CLINVAR_COLORS:
+        return CLINVAR_COLORS[exact]
+    return CLINVAR_COLORS.get(fallback_class, SILVER_GRAY)
 
 
 # ---------------------------------------------------------------------------
@@ -273,8 +245,8 @@ def plot_qc_replicates(
             y = pd.to_numeric(raw_df[f"{prefix}_{r2}"], errors="coerce")
             mask = x.notna() & y.notna() & np.isfinite(x) & np.isfinite(y)
             is_excl = (r1 in excl_set) or (r2 in excl_set)
-            color = "#dc2626" if is_excl else "#2563eb"
-            ax.scatter(x[mask], y[mask], s=5, alpha=0.22, color=color, edgecolors="none", rasterized=True)
+            color = "#CA7682" if is_excl else "#1D7AAB"
+            ax.scatter(x[mask], y[mask], s=5, alpha=0.25, color=color, edgecolors="none", rasterized=True)
             lo = min(float(np.nanpercentile(x[mask], 1)), float(np.nanpercentile(y[mask], 1)), 0.2)
             hi = max(float(np.nanpercentile(x[mask], 99)), float(np.nanpercentile(y[mask], 99)), 1.6)
             ax.plot([lo, hi], [lo, hi], ls="--", lw=1, color="#475569", alpha=0.7)
@@ -284,7 +256,7 @@ def plot_qc_replicates(
             r_val = audit.pairwise_pearson.get(key, float("nan"))
             rho_val = audit.pairwise_spearman.get(key, float("nan"))
             tag = " [EXCLUDED]" if is_excl else " [KEPT]"
-            ax.set_title(f"Rep {r1} vs Rep {r2}{tag}", color="#b91c1c" if is_excl else "#0f172a")
+            ax.set_title(f"Rep {r1} vs Rep {r2}{tag}", color="#943744" if is_excl else "#0f172a")
             ax.set_xlabel(f"Rep {r1} score")
             ax.set_ylabel(f"Rep {r2} score")
             ax.text(
@@ -302,9 +274,9 @@ def plot_qc_replicates(
     # Row 2: Individual replicate histograms (Synonymous / Missense / Nonsense or 3-nt del)
     has_nons = (raw_df["variant_category"] == "nonsense").sum() >= 5
     rep_class_specs = [
-        ("synonymous", "Synonymous", "#059669"),
-        ("missense", "Missense", "#2563eb"),
-        ("nonsense", "Nonsense", "#dc2626") if has_nons else ("3nt deletion", "3-nt deletion", "#d97706"),
+        ("synonymous", "Synonymous", "#4B91A6"),
+        ("missense", "Missense", "#1D7AAB"),
+        ("nonsense", "Nonsense", "#CA7682") if has_nons else ("3nt deletion", "3-nt deletion", "#A84957"),
     ]
     for idx in range(n_cols):
         ax = fig.add_subplot(gs[1, idx])
@@ -337,7 +309,7 @@ def plot_qc_replicates(
                     )
             ax.axvline(1.0, color="#0f172a", ls=":", lw=1.1)
             tag = " [EXCLUDED]" if is_excl else " [KEPT]"
-            ax.set_title(f"Replicate {r} Distribution{tag}", color="#b91c1c" if is_excl else "#0f172a")
+            ax.set_title(f"Replicate {r} Distribution{tag}", color="#943744" if is_excl else "#0f172a")
             ax.set_xlabel(f"Rep {r} score")
             ax.set_ylabel("Density")
             ax.legend(loc="upper right", fontsize=7.4, frameon=True)
@@ -350,8 +322,8 @@ def plot_qc_replicates(
     for d in domains:
         ax_cov.axvspan(int(d["start"]), int(d["end"]), color=dpal.get(d["name"], "#94a3b8"), alpha=0.14)
     pct_cov = 100.0 * pos_df["n_missense"].to_numpy(dtype=float) / 19.0
-    ax_cov.fill_between(pos_df["position"], 0, pct_cov, color="#0d9488", alpha=0.35)
-    ax_cov.plot(pos_df["position"], pct_cov, color="#0f766e", lw=0.9)
+    ax_cov.fill_between(pos_df["position"], 0, pct_cov, color="#63A1C4", alpha=0.38)
+    ax_cov.plot(pos_df["position"], pct_cov, color="#176082", lw=0.9)
     mean_cov = float(np.mean(pct_cov))
     ax_cov.axhline(mean_cov, color="#334155", ls="--", lw=1.0, label=f"Mean coverage: {mean_cov:.1f}%")
     ax_cov.set_xlim(1, int(pos_df["position"].max()))
@@ -373,7 +345,7 @@ def plot_qc_replicates(
             ax_bc.hist(
                 np.clip(bcs, lo_b, cap),
                 bins=edges,
-                color="#3b82f6",
+                color="#1D7AAB",
                 alpha=0.82,
                 edgecolor="white",
                 lw=0.6,
@@ -466,8 +438,8 @@ def plot_domain_heatmap(
     if vmax <= wt_center:
         vmax = wt_center + 0.5
 
-    # Fowler Lab convention: Blue = reduced / LoF, White = WT (1.0), Red = increased / GoF
-    cmap = matplotlib.colormaps[FOWLER_CMAP].with_extremes(bad="#f1f5f9")
+    # Official Fowler Lab 25-stop diverging palette: Blue = LoF, White = WT (1.0), Rose/Wine = GoF, missing = #E0E0E0
+    cmap = get_fowler_diverging_cmap(bad_color=NEUTRAL_GRAY)
     norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
 
     n_panels = max(1, int(np.ceil(prot_len / 170.0)))
@@ -477,7 +449,7 @@ def plot_domain_heatmap(
     outer = fig.add_gridspec(n_panels, 1, hspace=0.40)
 
     dpal = _domain_palette(domains)
-    ss_colors = {"helix": "#ea580c", "sheet": "#0284c7", "coil": "#e2e8f0", "": "#f1f5f9"}
+    ss_colors = {"helix": "#CA7682", "sheet": "#1D7AAB", "coil": NEUTRAL_GRAY, "": NEUTRAL_GRAY}
     pos_mean = pos_df.set_index("position")["mean_score"].reindex(range(1, prot_len + 1)).to_numpy(dtype=float)
     pos_ss = pos_df.set_index("position")["secondary_structure"].reindex(range(1, prot_len + 1)).fillna("").to_list()
 
@@ -573,10 +545,10 @@ def plot_domain_heatmap(
         cbar.set_label("Score (Blue = reduced / LoF · White = WT 1.0 · Red = increased / GoF)", fontsize=9.0)
 
     legend_handles = [
-        Patch(facecolor="#ea580c", label="α-helix"),
-        Patch(facecolor="#0284c7", label="β-sheet"),
-        Patch(facecolor="#e2e8f0", label="Coil / linker"),
-        Patch(facecolor="#f1f5f9", edgecolor="#94a3b8", label="Missing"),
+        Patch(facecolor="#CA7682", label="α-helix"),
+        Patch(facecolor="#1D7AAB", label="β-sheet"),
+        Patch(facecolor=NEUTRAL_GRAY, label="Coil / linker"),
+        Patch(facecolor=NEUTRAL_GRAY, edgecolor="#808080", label="Missing"),
     ]
     fig.legend(
         handles=legend_handles,
@@ -610,16 +582,16 @@ def plot_class_and_clinvar_histogram(
     *,
     wt_center: float = 1.0,
     syn_thresholds: dict[str, float] | None = None,
-    min_stars: int = 2,
+    min_stars: int = 1,
 ) -> dict[str, str]:
     _, plt = _setup_style()
 
     class_specs = [
-        ("synonymous", "Synonymous", "#059669"),
-        ("missense", "Missense", "#2563eb"),
-        ("3nt deletion", "3-nt deletion", "#d97706"),
-        ("nonsense", "Nonsense", "#7c3aed"),
-        ("frameshift", "Frameshift", "#475569"),
+        ("synonymous", "Synonymous", "#4B91A6"),
+        ("missense", "Missense", "#1D7AAB"),
+        ("3nt deletion", "3-nt deletion", "#CA7682"),
+        ("nonsense", "Nonsense", "#943744"),
+        ("frameshift", "Frameshift", "#671B28"),
     ]
     active_classes = []
     for cat, lbl, col in class_specs:
@@ -642,11 +614,11 @@ def plot_class_and_clinvar_histogram(
     blb_df = cv_hi[cv_hi["clinvar_class"] == "B/LB"].dropna(subset=["score_clean"]).sort_values("score_clean")
 
     n_cls = len(active_classes)
-    heights = [1.45 if cat == "missense" else 0.95 for cat, _, _, _ in active_classes] + [1.25]
+    heights = [1.55 if cat == "missense" else 0.95 for cat, _, _, _ in active_classes] + [1.35]
     fig, axes = plt.subplots(
         n_cls + 1,
         1,
-        figsize=(11.2, 1.55 * n_cls + 2.8),
+        figsize=(11.4, 1.55 * n_cls + 2.9),
         sharex=True,
         gridspec_kw={"height_ratios": heights, "hspace": 0.14},
     )
@@ -657,9 +629,9 @@ def plot_class_and_clinvar_histogram(
     for idx, (cat, lbl, col, vals) in enumerate(active_classes):
         ax = axes[idx]
         if lo_c is not None and hi_c is not None:
-            ax.axvspan(lo_c, hi_c, color="#059669", alpha=0.07, zorder=0)
-            ax.axvline(lo_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
-            ax.axvline(hi_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
+            ax.axvspan(lo_c, hi_c, color=NEUTRAL_GRAY, alpha=0.35, zorder=0)
+            ax.axvline(lo_c, color="#4B91A6", ls="--", lw=0.85, alpha=0.8)
+            ax.axvline(hi_c, color="#4B91A6", ls="--", lw=0.85, alpha=0.8)
         ax.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
 
         ax.hist(
@@ -680,29 +652,30 @@ def plot_class_and_clinvar_histogram(
             fontsize=8.8,
             fontweight="bold",
             color="#0f172a",
-            bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#e2e8f0", alpha=0.9),
+            bbox=dict(boxstyle="round,pad=0.22", fc="white", ec=NEUTRAL_GRAY, alpha=0.92),
         )
         ax.set_ylabel("Density", fontsize=8.2)
 
-        # Overlay ClinVar >=2* P/LP and B/LB missense variants as dashed vertical lines on the Missense panel!
+        # Overlay ClinVar >=min_stars P/LP and B/LB missense variants as dashed lines on the Missense panel
         if cat == "missense":
             ymax = ax.get_ylim()[1]
-            ax.set_ylim(0, ymax * 1.42)
-            # Combine all labeled lines sorted left-to-right so we can cleanly stagger tiers with zero collisions
-            all_lines = [
-                (float(np.clip(r.score_clean, x_lo, x_hi)), str(r.variant), CLINVAR_COLORS["B/LB"], 1.35)
-                for r in blb_df.itertuples(index=False)
-            ] + [
-                (float(np.clip(r.score_clean, x_lo, x_hi)), str(r.variant), CLINVAR_COLORS["P/LP"], 1.45)
+            ax.set_ylim(0, ymax * 1.44)
+            # Draw all B/LB lines (B=#1D7AAB, LB=#63A1C4)
+            for r in blb_df.itertuples(index=False):
+                xv = float(np.clip(r.score_clean, x_lo, x_hi))
+                lcol = _clinvar_exact_color(r, "B/LB")
+                ax.axvline(xv, color=lcol, ls="--", lw=1.05 if len(blb_df) > 10 else 1.35, alpha=0.62 if len(blb_df) > 10 else 0.90, zorder=3)
+            # Draw all P/LP lines (P=#CA7682, LP=#E6B1B8) and label P/LP variants cleanly
+            plp_lines = [
+                (float(np.clip(r.score_clean, x_lo, x_hi)), str(r.variant), _clinvar_exact_color(r, "P/LP"))
                 for r in plp_df.itertuples(index=False)
             ]
-            all_lines.sort(key=lambda t: t[0])
+            plp_lines.sort(key=lambda t: t[0])
             tier_last_x = [-1e9, -1e9, -1e9]
             min_dx = (x_hi - x_lo) * 0.085
-            for xv, vname, lcol, lw in all_lines:
-                ax.axvline(xv, color=lcol, ls="--", lw=lw, alpha=0.90, zorder=4)
-                if len(all_lines) <= 18:
-                    # Pick the lowest tier that has enough horizontal clearance
+            for xv, vname, lcol in plp_lines:
+                ax.axvline(xv, color=lcol, ls="--", lw=1.50, alpha=0.95, zorder=5)
+                if len(plp_lines) <= 14:
                     chosen_t = 0
                     for t_i in range(3):
                         if xv - tier_last_x[t_i] >= min_dx:
@@ -712,32 +685,46 @@ def plot_class_and_clinvar_histogram(
                         chosen_t = int(np.argmin(tier_last_x))
                     tier_last_x[chosen_t] = xv
                     y_lbl = ymax * (1.28 - 0.13 * chosen_t)
+                    ha_align = "right" if xv >= x_hi - (x_hi - x_lo) * 0.03 else ("left" if xv <= x_lo + (x_hi - x_lo) * 0.03 else "center")
+                    x_txt = (xv - (x_hi - x_lo) * 0.01) if ha_align == "right" else ((xv + (x_hi - x_lo) * 0.01) if ha_align == "left" else xv)
                     ax.text(
-                        xv,
+                        x_txt,
                         y_lbl,
                         vname,
-                        ha="center",
+                        ha=ha_align,
                         va="bottom",
-                        fontsize=7.3,
+                        fontsize=7.2,
                         fontweight="bold",
-                        color=lcol,
-                        bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.82),
+                        color="#7F2936" if lcol == "#E6B1B8" else lcol,
+                        bbox=dict(boxstyle="round,pad=0.10", fc="white", ec="none", alpha=0.82),
                         zorder=6,
                     )
             from matplotlib.lines import Line2D
 
-            handles = [
-                Line2D([0], [0], color=CLINVAR_COLORS["P/LP"], ls="--", lw=1.5, label=f"ClinVar ≥{min_stars}★ P/LP (n={len(plp_df)})"),
-                Line2D([0], [0], color=CLINVAR_COLORS["B/LB"], ls="--", lw=1.5, label=f"ClinVar ≥{min_stars}★ B/LB (n={len(blb_df)})"),
-            ]
-            ax.legend(handles=handles, loc="center right", frameon=True, fontsize=7.8)
+            handles = []
+            if len(plp_df):
+                n_p = int((plp_df["clinvar_sig_exact"].isin(["Pathogenic", "Pathogenic/Likely pathogenic"])).sum()) if "clinvar_sig_exact" in plp_df.columns else len(plp_df)
+                n_lp = int((plp_df["clinvar_sig_exact"] == "Likely pathogenic").sum()) if "clinvar_sig_exact" in plp_df.columns else 0
+                if n_p:
+                    handles.append(Line2D([0], [0], color=CLINVAR_COLORS["P"], ls="--", lw=1.6, label=f"ClinVar ≥{min_stars}★ Pathogenic / P/LP (n={n_p})"))
+                if n_lp:
+                    handles.append(Line2D([0], [0], color=CLINVAR_COLORS["LP"], ls="--", lw=1.6, label=f"ClinVar ≥{min_stars}★ Likely pathogenic (n={n_lp})"))
+            if len(blb_df):
+                n_b = int((blb_df["clinvar_sig_exact"].isin(["Benign", "Benign/Likely benign"])).sum()) if "clinvar_sig_exact" in blb_df.columns else len(blb_df)
+                n_lb = int((blb_df["clinvar_sig_exact"] == "Likely benign").sum()) if "clinvar_sig_exact" in blb_df.columns else 0
+                if n_b:
+                    handles.append(Line2D([0], [0], color=CLINVAR_COLORS["B"], ls="--", lw=1.6, label=f"ClinVar ≥{min_stars}★ Benign / B/LB (n={n_b})"))
+                if n_lb:
+                    handles.append(Line2D([0], [0], color=CLINVAR_COLORS["LB"], ls="--", lw=1.6, label=f"ClinVar ≥{min_stars}★ Likely benign (n={n_lb})"))
+            if handles:
+                ax.legend(handles=handles, loc="center right", frameon=True, fontsize=7.4)
 
-    # Bottom panel: Clean ClinVar >=2* strip + boxplot (strictly missense, SpliceAI <= max)
+    # Bottom panel: ClinVar >=min_stars strip + boxplot (each dot colored by exact P/LP/B/LB/VUS; mixed boxes P=#CA7682, B=#1D7AAB)
     ax_bot = axes[-1]
     if lo_c is not None and hi_c is not None:
-        ax_bot.axvspan(lo_c, hi_c, color="#059669", alpha=0.07, zorder=0)
-        ax_bot.axvline(lo_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
-        ax_bot.axvline(hi_c, color="#059669", ls="--", lw=0.85, alpha=0.75)
+        ax_bot.axvspan(lo_c, hi_c, color=NEUTRAL_GRAY, alpha=0.35, zorder=0)
+        ax_bot.axvline(lo_c, color="#4B91A6", ls="--", lw=0.85, alpha=0.8)
+        ax_bot.axvline(hi_c, color="#4B91A6", ls="--", lw=0.85, alpha=0.8)
     ax_bot.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
 
     rng = np.random.default_rng(42)
@@ -747,19 +734,21 @@ def plot_class_and_clinvar_histogram(
         ("B/LB", f"ClinVar ≥{min_stars}★ B/LB", CLINVAR_COLORS["B/LB"]),
     ]
     y_ticks, y_labels = [], []
-    for y_pos, (cls_key, lbl, col) in enumerate(groups):
-        vals = pd.to_numeric(cv_hi.loc[cv_hi["clinvar_class"] == cls_key, "score_clean"], errors="coerce").dropna()
+    for y_pos, (cls_key, lbl, box_col) in enumerate(groups):
+        sub_g = cv_hi[cv_hi["clinvar_class"] == cls_key].dropna(subset=["score_clean"])
+        vals = pd.to_numeric(sub_g["score_clean"], errors="coerce").dropna()
         y_ticks.append(y_pos)
         y_labels.append(f"{lbl}\n(n={len(vals)})")
         if len(vals) >= 1:
-            jitter = rng.uniform(-0.16, 0.16, size=len(vals))
+            jitter = rng.uniform(-0.17, 0.17, size=len(vals))
+            dot_cols = [_clinvar_exact_color(r, cls_key) for r in sub_g.itertuples(index=False)]
             ax_bot.scatter(
                 np.clip(vals, x_lo, x_hi),
                 y_pos + jitter,
-                color=col,
-                s=28 if cls_key != "VUS" else 13,
-                alpha=0.88 if cls_key != "VUS" else 0.50,
-                edgecolors="white",
+                c=dot_cols,
+                s=30 if cls_key != "VUS" else 11,
+                alpha=0.92 if cls_key != "VUS" else 0.48,
+                edgecolors="#334155" if cls_key != "VUS" else "white",
                 linewidths=0.35,
                 zorder=3,
             )
@@ -774,9 +763,9 @@ def plot_class_and_clinvar_histogram(
                 zorder=2,
             )
             for patch in bp["boxes"]:
-                patch.set_facecolor(col)
-                patch.set_alpha(0.18)
-                patch.set_edgecolor(col)
+                patch.set_facecolor(box_col)
+                patch.set_alpha(0.22)
+                patch.set_edgecolor(box_col)
             for med in bp["medians"]:
                 med.set_color("#0f172a")
                 med.set_linewidth(1.5)
@@ -785,7 +774,7 @@ def plot_class_and_clinvar_histogram(
     ax_bot.set_yticklabels(y_labels)
     ax_bot.set_ylim(-0.6, len(groups) - 0.4)
     ax_bot.set_xlim(x_lo, x_hi)
-    ax_bot.set_xlabel("Clean abundance score (shaded green = synonymous 2.5–97.5% interval)")
+    ax_bot.set_xlabel("Clean abundance score (shaded gray = synonymous 2.5–97.5% interval)")
 
     sa_cut = clinvar_stats.get("max_spliceai_cutoff", 0.20)
     lines = [f"Filter: missense, ≥{min_stars}★, SpliceAI ≤ {sa_cut:.2f}"]
@@ -809,7 +798,7 @@ def plot_class_and_clinvar_histogram(
         ha="right",
         va="top",
         fontsize=8.1,
-        bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="#cbd5e1", alpha=0.92),
+        bbox=dict(boxstyle="round,pad=0.35", fc="white", ec=NEUTRAL_GRAY, alpha=0.92),
     )
 
     fig.suptitle(
@@ -836,7 +825,7 @@ def plot_gnomad_variants(
     *,
     low_cutoff: float | None = None,
     high_cutoff: float | None = None,
-    min_stars: int = 2,
+    min_stars: int = 1,
 ) -> dict[str, str]:
     _, plt = _setup_style()
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 4.9), gridspec_kw={"wspace": 0.28})
@@ -855,40 +844,41 @@ def plot_gnomad_variants(
         is_hi_blb = (cv == "B/LB") & (stars >= min_stars) & pass_sa
         bg_mask = ~(is_hi_plp | is_hi_blb)
 
-        ax1.scatter(log_af[bg_mask], sc[bg_mask], s=14, alpha=0.42, color="#64748b", label=f"gnomAD missense (n={int(bg_mask.sum())})")
+        ax1.scatter(log_af[bg_mask], sc[bg_mask], s=14, alpha=0.45, color=SILVER_GRAY, label=f"gnomAD missense (n={int(bg_mask.sum())})")
         if is_hi_blb.any():
+            blb_cols = [_clinvar_exact_color(r, "B/LB") for r in obs[is_hi_blb].itertuples(index=False)]
             ax1.scatter(
                 log_af[is_hi_blb],
                 sc[is_hi_blb],
-                s=44,
-                alpha=0.95,
-                color=CLINVAR_COLORS["B/LB"],
-                edgecolors="black",
-                linewidths=0.5,
+                s=36,
+                alpha=0.92,
+                c=blb_cols,
+                edgecolors="#176082",
+                linewidths=0.45,
                 label=f"ClinVar ≥{min_stars}★ B/LB (n={int(is_hi_blb.sum())})",
                 zorder=4,
             )
-            for r in obs[is_hi_blb].itertuples(index=False):
-                ax1.text(np.log10(r.gnomad_af), r.score_clean + 0.06, str(r.variant), fontsize=7.3, color=CLINVAR_COLORS["B/LB"], fontweight="bold", ha="center")
         if is_hi_plp.any():
+            plp_cols = [_clinvar_exact_color(r, "P/LP") for r in obs[is_hi_plp].itertuples(index=False)]
             ax1.scatter(
                 log_af[is_hi_plp],
                 sc[is_hi_plp],
-                s=48,
+                s=46,
                 alpha=0.95,
-                color=CLINVAR_COLORS["P/LP"],
-                edgecolors="black",
-                linewidths=0.5,
+                c=plp_cols,
+                edgecolors="#520F1C",
+                linewidths=0.55,
                 label=f"ClinVar ≥{min_stars}★ P/LP (n={int(is_hi_plp.sum())})",
                 zorder=5,
             )
-            for r in obs[is_hi_plp].itertuples(index=False):
-                ax1.text(np.log10(r.gnomad_af) + 0.08, r.score_clean + 0.04, str(r.variant), fontsize=7.3, color=CLINVAR_COLORS["P/LP"], fontweight="bold")
+            if int(is_hi_plp.sum()) <= 8:
+                for r in obs[is_hi_plp].itertuples(index=False):
+                    ax1.text(np.log10(r.gnomad_af) + 0.08, r.score_clean + 0.04, str(r.variant), fontsize=7.3, color="#943744", fontweight="bold")
         ax1.axhline(1.0, color="#0f172a", ls=":", lw=1.0)
         if low_cutoff is not None:
-            ax1.axhline(low_cutoff, color="#1d4ed8", ls="--", lw=0.9, alpha=0.7, label=f"Syn 2.5% ({low_cutoff:.2f})")
+            ax1.axhline(low_cutoff, color="#1D7AAB", ls="--", lw=0.9, alpha=0.75, label=f"Syn 2.5% ({low_cutoff:.2f})")
         if high_cutoff is not None:
-            ax1.axhline(high_cutoff, color="#dc2626", ls="--", lw=0.9, alpha=0.7, label=f"Syn 97.5% ({high_cutoff:.2f})")
+            ax1.axhline(high_cutoff, color="#CA7682", ls="--", lw=0.9, alpha=0.75, label=f"Syn 97.5% ({high_cutoff:.2f})")
         rho = gnomad_stats.get("spearman_score_vs_log10_af")
         if rho is not None:
             ax1.text(
@@ -898,7 +888,7 @@ def plot_gnomad_variants(
                 transform=ax1.transAxes,
                 va="top",
                 fontsize=8.4,
-                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cbd5e1", alpha=0.92),
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=NEUTRAL_GRAY, alpha=0.92),
             )
         ax1.legend(loc="upper right", frameon=True, fontsize=7.5)
     else:
@@ -923,18 +913,18 @@ def plot_gnomad_variants(
 
     if data_list:
         bp = ax2.boxplot(data_list, tick_labels=labels_list, showfliers=False, patch_artist=True, widths=0.55)
-        palette = ["#94a3b8", "#60a5fa", "#3b82f6", "#0d9488", "#059669"]
+        palette = [NEUTRAL_GRAY, "#B8DCE8", "#7AB5D1", "#63A1C4", "#1D7AAB"]
         for patch, col in zip(bp["boxes"], palette):
             patch.set_facecolor(col)
-            patch.set_alpha(0.45)
+            patch.set_alpha(0.65)
         for med in bp["medians"]:
             med.set_color("#0f172a")
             med.set_linewidth(1.5)
         ax2.axhline(1.0, color="#0f172a", ls=":", lw=1.0)
         if low_cutoff is not None:
-            ax2.axhline(low_cutoff, color="#1d4ed8", ls="--", lw=0.9, alpha=0.7)
+            ax2.axhline(low_cutoff, color="#1D7AAB", ls="--", lw=0.9, alpha=0.75)
         if high_cutoff is not None:
-            ax2.axhline(high_cutoff, color="#dc2626", ls="--", lw=0.9, alpha=0.7)
+            ax2.axhline(high_cutoff, color="#CA7682", ls="--", lw=0.9, alpha=0.75)
 
     c = gnomad_stats.get("constraint") or {}
     c_lines = []
@@ -998,10 +988,17 @@ def plot_vep_predictors(
             x_max_v = min(3.2, float(np.percentile(sub["score_clean"], 99.5)) + 0.05)
             x = np.clip(sub["score_clean"].to_numpy(dtype=float), 0.0, x_max_v)
             y = sub[col].to_numpy(dtype=float)
-            hb = ax.hexbin(x, y, gridsize=34, cmap="Blues", mincnt=1, bins="log")
+            from matplotlib.colors import LinearSegmentedColormap
+
+            fowler_blues = LinearSegmentedColormap.from_list(
+                "fowler_blues",
+                ["#F9FCFE", "#D0E8F0", "#99C8DC", "#63A1C4", "#1D7AAB", "#176082"],
+                N=256,
+            )
+            hb = ax.hexbin(x, y, gridsize=34, cmap=fowler_blues, mincnt=1, bins="log")
             fig.colorbar(hb, ax=ax, label="log10(count)", pad=0.02, shrink=0.85)
-            ax.axvline(cut, color="#1d4ed8", ls="--", lw=1.0, alpha=0.85)
-            ax.axhline(thresh, color="#7c3aed", ls="--", lw=1.0, alpha=0.85)
+            ax.axvline(cut, color="#1D7AAB", ls="--", lw=1.0, alpha=0.85)
+            ax.axhline(thresh, color="#CA7682", ls="--", lw=1.0, alpha=0.85)
             ax.text(
                 0.03,
                 0.96,
@@ -1027,18 +1024,18 @@ def plot_vep_predictors(
     m_sc = pos_df["mean_score"].to_numpy(dtype=float)
     m_am = pos_df["mean_am"].to_numpy(dtype=float)
 
-    l1 = ax_p.plot(pos, m_sc, color="#2563eb", lw=1.2, label="Positional mean score (left axis)")
+    l1 = ax_p.plot(pos, m_sc, color="#1D7AAB", lw=1.2, label="Positional mean score (left axis)")
     ax_p.axhline(1.0, color="#64748b", ls=":", lw=0.9, alpha=0.7)
-    ax_p.set_ylabel("Mean score", color="#1d4ed8")
-    ax_p.tick_params(axis="y", labelcolor="#1d4ed8")
+    ax_p.set_ylabel("Mean score", color="#176082")
+    ax_p.tick_params(axis="y", labelcolor="#176082")
     ax_p.set_xlabel("Residue position")
     ax_p.set_xlim(1, int(pos_df["position"].max()))
 
     ax_r = ax_p.twinx()
-    l2 = ax_r.plot(pos, m_am, color="#dc2626", lw=1.1, alpha=0.82, label="Positional mean AlphaMissense (right axis)")
-    ax_r.axhline(0.564, color="#dc2626", ls="--", lw=0.8, alpha=0.6)
-    ax_r.set_ylabel("Mean AlphaMissense", color="#b91c1c")
-    ax_r.tick_params(axis="y", labelcolor="#b91c1c")
+    l2 = ax_r.plot(pos, m_am, color="#CA7682", lw=1.1, alpha=0.88, label="Positional mean AlphaMissense (right axis)")
+    ax_r.axhline(0.564, color="#CA7682", ls="--", lw=0.8, alpha=0.65)
+    ax_r.set_ylabel("Mean AlphaMissense", color="#943744")
+    ax_r.tick_params(axis="y", labelcolor="#943744")
     ax_r.set_ylim(0, 1.05)
     ax_r.spines["right"].set_visible(True)
 
@@ -1048,7 +1045,7 @@ def plot_vep_predictors(
         ax_r.scatter(
             disc["position"],
             disc["mean_am"],
-            color="#7c3aed",
+            color="#671B28",
             s=18,
             zorder=5,
             label=f"High AM + WT-like score (n={len(disc)} pos; candidate orthogonal functional sites)",
@@ -1075,7 +1072,6 @@ def plot_vep_predictors(
 
 
 def _make_score_color_fn(pos_df: pd.DataFrame, wt_center: float = 1.0):
-    import matplotlib
     from matplotlib.colors import TwoSlopeNorm
 
     finite_s = pos_df["mean_score"].dropna()
@@ -1086,13 +1082,13 @@ def _make_score_color_fn(pos_df: pd.DataFrame, wt_center: float = 1.0):
     if vmax <= wt_center:
         vmax = wt_center + 0.5
     norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
-    cmap = matplotlib.colormaps[FOWLER_CMAP]
+    cmap = get_fowler_diverging_cmap(bad_color=NEUTRAL_GRAY)
     score_map = pos_df.set_index("position")["mean_score"].to_dict()
 
     def _fn(pos: int, _row: Any) -> tuple[float, float, float, float]:
         val = score_map.get(pos, np.nan)
         if val is None or not np.isfinite(val):
-            return (0.82, 0.85, 0.89, 1.0)
+            return (0.878, 0.878, 0.878, 1.0)  # #E0E0E0
         return tuple(float(c) for c in cmap(norm(float(val))))
 
     return _fn, cmap, norm
@@ -1132,7 +1128,7 @@ def plot_structure_function(
             edgecolors="none",
         )
         fig.colorbar(sc_p, ax=ax1, label="pLDDT", pad=0.02, shrink=0.85)
-        ax1.axvline(0.20, color="#1d4ed8", ls="--", lw=1.0, alpha=0.8)
+        ax1.axvline(0.20, color="#1D7AAB", ls="--", lw=1.0, alpha=0.85)
         rho = struct_stats.get("spearman_score_vs_rsa")
         if rho is not None:
             ax1.text(
@@ -1152,13 +1148,13 @@ def plot_structure_function(
     ax2 = fig.add_subplot(row1_gs[0, 1])
     cat_boxes, cat_lbls, cat_cols = [], [], []
     for col_name, val, lbl, c_hex in [
-        ("burial_class", "buried", "Buried", "#dc2626"),
-        ("burial_class", "exposed", "Exposed", "#2563eb"),
-        ("order_class", "ordered", "Ordered", "#7c3aed"),
-        ("order_class", "disordered", "Disord.", "#94a3b8"),
-        ("secondary_structure", "helix", "α-Helix", "#ea580c"),
-        ("secondary_structure", "sheet", "β-Sheet", "#0284c7"),
-        ("secondary_structure", "coil", "Coil", "#64748b"),
+        ("burial_class", "buried", "Buried", "#CA7682"),
+        ("burial_class", "exposed", "Exposed", "#63A1C4"),
+        ("order_class", "ordered", "Ordered", "#943744"),
+        ("order_class", "disordered", "Disord.", SILVER_GRAY),
+        ("secondary_structure", "helix", "α-Helix", "#D68F99"),
+        ("secondary_structure", "sheet", "β-Sheet", "#1D7AAB"),
+        ("secondary_structure", "coil", "Coil", NEUTRAL_GRAY),
     ]:
         if col_name in p.columns:
             vals = p.loc[p[col_name] == val, "mean_score"].dropna().to_numpy(dtype=float)
@@ -1193,8 +1189,8 @@ def plot_structure_function(
             widths=0.55,
         )
         for patch in bp["boxes"]:
-            patch.set_facecolor("#0d9488")
-            patch.set_alpha(0.45)
+            patch.set_facecolor("#63A1C4")
+            patch.set_alpha(0.55)
         for med in bp["medians"]:
             med.set_color("#0f172a")
             med.set_linewidth(1.5)
@@ -1239,7 +1235,7 @@ def plot_structure_function(
     low_pos = p.sort_values("mean_score").head(10)
     if not low_pos.empty:
         lbls = [f"{r.wt_aa}{int(r.position)} ({'B' if r.burial_class == 'buried' else 'E'})" for r in low_pos.itertuples(index=False)]
-        ax_lo.barh(lbls[::-1], low_pos["mean_score"].to_numpy()[::-1], color="#1d4ed8", alpha=0.82)
+        ax_lo.barh(lbls[::-1], low_pos["mean_score"].to_numpy()[::-1], color="#1D7AAB", alpha=0.88)
         ax_lo.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
         ax_lo.set_xlabel("Mean score")
         ax_lo.set_title("Lowest-Scoring Positions (Blue = LoF)")
@@ -1251,7 +1247,7 @@ def plot_structure_function(
             f"{r.wt_aa}{int(r.position)} ({str(r.domain).split()[0]}, {'B' if r.burial_class == 'buried' else 'E'})"
             for r in hi_pos.itertuples(index=False)
         ]
-        ax_hi.barh(lbls[::-1], hi_pos["mean_score"].to_numpy()[::-1], color="#dc2626", alpha=0.82)
+        ax_hi.barh(lbls[::-1], hi_pos["mean_score"].to_numpy()[::-1], color="#CA7682", alpha=0.92)
         ax_hi.axvline(wt_center, color="#0f172a", ls=":", lw=1.0)
         ax_hi.set_xlabel("Mean score")
         ax_hi.set_title("Highest-Scoring Positions (Red = GoF / Elevated Signal)")
@@ -1318,7 +1314,7 @@ def plot_position_clustering(
     if vmax <= wt_center:
         vmax = wt_center + 0.5
     norm = TwoSlopeNorm(vmin=vmin, vcenter=wt_center, vmax=vmax)
-    hm_cmap = matplotlib.colormaps[FOWLER_CMAP].with_extremes(bad="#f1f5f9")
+    hm_cmap = get_fowler_diverging_cmap(bad_color=NEUTRAL_GRAY)
 
     # Top cluster annotation bar (unique color per cluster annotated right on top!)
     ax_bar = fig.add_subplot(row1[0])
@@ -1385,7 +1381,7 @@ def plot_position_clustering(
         prof_rows.append(raw_mat.loc[pos_in_c].mean(axis=0).to_numpy(dtype=float))
         prof_lbls.append(f"C{s.cluster_id} (n={s.n_positions}): {s.label}")
     prof_arr = np.vstack(prof_rows)
-    ax_prof.imshow(prof_arr, aspect="auto", cmap=FOWLER_CMAP, norm=norm)
+    ax_prof.imshow(prof_arr, aspect="auto", cmap=hm_cmap, norm=norm)
     ax_prof.set_xticks(range(len(AA_ORDER)))
     ax_prof.set_xticklabels(AA_ORDER, fontsize=8.5)
     ax_prof.set_yticks(range(k))

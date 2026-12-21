@@ -6,7 +6,7 @@ This file provides practical instructions for AI agents (Antigravity, Claude Cod
 
 `dms_basic_analysis` is the downstream Tier-3 sibling of [`bclconvert`](https://github.com/FowlerLab/bclconvert), [`subassembly_lite`](https://github.com/FowlerLab/subassembly_lite), and [`seqtoscore`](https://github.com/FowlerLab/seqtoscore). It takes scored deep mutational scanning (DMS) outputs from `seqtoscore` (or any generic variant score table) and produces an organized project directory (`~/projects/<GENE>/`), publication-style DMS figures, score-projected 3D structures, position-clustering & variant-effect-predictor analyses, and a concise **Variant Effect Map Report** (Markdown + self-contained interactive HTML).
 
-- **Scope:** Downstream variant-level QC/filtering (e.g., excluding bad replicates), biological & structural annotation (UniProt/InterPro domains, AlphaFold RSA/burial/secondary structure/pLDDT), position substitution-profile clustering, clinical & population variant analysis (ClinVar ≥2★ + gnomAD v4), variant effect predictor comparison (AlphaMissense + REVEL), publication figures, and Variant Effect Map reporting.
+- **Scope:** Downstream variant-level QC/filtering (e.g., excluding bad replicates), biological & structural annotation (UniProt/InterPro domains, AlphaFold RSA/burial/secondary structure/pLDDT), position substitution-profile clustering, clinical & population variant analysis (ClinVar ≥1★ + SpliceAI ≤ 0.20 + gnomAD v4), variant effect predictor comparison (AlphaMissense + REVEL), publication figures, and Variant Effect Map reporting.
 - **Zero external binary dependencies:** Do **not** introduce shell calls to PyMOL, DSSP, FreeSASA, Rscript, Conda, or Docker. Everything runs cleanly inside `uv` via pure Python + PyPI wheels (`click`, `numpy`, `pandas`, `scipy`, `scikit-learn`, `matplotlib`, `pyyaml`, `requests`).
 
 ## 2. Repository Map
@@ -25,7 +25,9 @@ dms_basic_analysis/
 │   ├── annotate.py                       # UniProt/InterPro domains, AlphaFold DB + AlphaMissense, MyVariant/dbNSFP REVEL, gnomAD v4, ClinVar
 │   ├── structure.py                      # Pure-Python mmCIF parser, vectorized Shrake-Rupley RSA, DSSP-lite 2° structure, B-factor .cif/.pdb writer
 │   ├── clustering.py                     # Position 20-AA profile matrix, Ward hierarchical clustering, silhouette k, biochemical archetype interpretation
-│   ├── plotting.py                       # Lazy Matplotlib publication figures (PNG + SVG, 7 panels)
+│   ├── palette.py                        # Official Fowler Lab clinical & 25-stop diverging score color palette
+│   ├── ribbon3d.py                       # Pure-Python shaded 3D ribbon renderer for Matplotlib structure panels
+│   ├── plotting.py                       # Lazy Matplotlib publication figures (PNG + SVG, 8 panels)
 │   ├── report.py                         # Variant Effect Map Report builder (Markdown + self-contained HTML w/ 3Dmol.js viewer)
 │   └── pipeline.py                       # End-to-end orchestration
 ├── tests/
@@ -98,7 +100,7 @@ When a user asks you to analyze a new DMS dataset, **do not dump a long question
    - **Assay & construct:** Confirm what the assay measures, N- vs C-terminal tag (e.g., C-term tags exclude nonsense variants), cell line/treatment condition, and any known control variants or biological questions the user cares about most.
    - **Filtering choices:** Present any auto-flagged outlier replicates (e.g., ETV6 Rep 3 with *r* ≈ 0.25 vs Rep 1–2 *r* = 0.75), barcode support, or under-sequencing caveats, and confirm which replicates/filters to apply (`exclude_replicates`, `min_reps`, `min_mean_barcodes`, primary `score` vs standardized `std_score`).
    - **Protein, domains & structure:** Confirm canonical UniProt isoform, whether to use AlphaFold or a specific experimental PDB structure, and any custom functional domains/motifs/binding interfaces (e.g., DNA-binding surface, ligand pocket, partner-binding cleft) to annotate.
-   - **Human/clinical context & report focus:** Confirm ClinVar star threshold (default `>= 2★`, with `>= 1★` summary for context), primary disease/inheritance mode, and any specific sections or emphasis requested for the Variant Effect Map Report.
+   - **Human/clinical context & report focus:** Confirm ClinVar star threshold (default `>= 1★`, SpliceAI `DS_max <= 0.20`, with gene-wide ClinVar inventory and `>= 2★` subset for context), primary disease/inheritance mode, and any specific sections or emphasis requested for the Variant Effect Map Report.
 3. **Run the quantitative pipeline (`filter` → `annotate` → `cluster` → `plot`):**
    - Execute `dms-analysis run <project_dir>`.
    - Visually inspect generated figures (`01_qc_replicates.png` through `07_position_clustering.png`) to catch axis clipping, sparse ClinVar/domain edge cases, or unexpected biological patterns before writing the narrative.
@@ -109,7 +111,7 @@ When a user asks you to analyze a new DMS dataset, **do not dump a long question
      - `protein_background` & `assay_interpretation` (what is known + what this specific assay can and cannot tell us)
      - `data_quality_notes` (honest assessment of coverage, replicate agreement, filtering impact, resequencing potential)
      - `structure_function_notes` & `clustering_notes` (connecting burial/domains/3D hotspots and position clusters to real structural biology)
-     - `clinical_variants_notes` (ClinVar ≥2★ separation, discordant pathogenic variants, VUS burden, gnomAD constraint & AF trends)
+     - `clinical_variants_notes` (gene-wide ClinVar inventory, ClinVar ≥1★ SpliceAI-filtered separation, discordant pathogenic variants, VUS burden, gnomAD constraint & AF trends)
      - `vep_notes` (AlphaMissense & REVEL correlation + mechanistic interpretation of high-VEP / WT-abundance discordant sites!)
      - `caveats_and_next_steps` & verified `references` (with PMID/DOI links)
 5. **Compile final report & surface 3D view:**
@@ -120,7 +122,7 @@ When a user asks you to analyze a new DMS dataset, **do not dump a long question
 
 - **Re-aggregation math (`qc_filter.py`):** Dropping an outlier replicate recomputes `score_clean`, `score_clean_sd`, `score_clean_se`, 95% Student's *t* CI, `score_clean_n_reps`, `mean_quant_barcodes_clean`, and synonymous 2.5–97.5% classification strictly from the kept replicates.
 - **Canonical sequence verification (`annotate.py`):** Every ClinVar, gnomAD, and MyVariant/dbNSFP REVEL missense mapping MUST verify `canonical_seq[pos - 1] == wt_aa` before joining, preventing silent off-by-one or alternative-isoform mismatches.
-- **Fowler Lab color convention (`plotting.py`, `report.py`):** Always render reduced/loss-of-function scores as **Blue**, WT as **White**, and increased/gain-of-function scores as **Red** (`RdBu_r`).
-- **Strict clinical variant filtering (`annotate.py`):** ClinVar benchmarking MUST restrict strictly to single-amino-acid missense variants (rejecting frameshifts/indels/nonsense), enforce `clinvar_stars >= min_stars` (default `2★`) consistently across ALL figures (including gnomAD overlays!), and exclude likely splice-altering variants (`SpliceAI DS_max > 0.20`) since transgenic cDNA assays do not measure splicing.
+- **Fowler Lab color convention (`palette.py`, `plotting.py`, `report.py`):** Always use the official Fowler Lab palette: 25-stop diverging ramp (`#176082` deep steel blue for reduced/LoF → `#FAF9FA`/`#E0E0E0` neutral WT → `#3A060D` deep wine red for increased/GoF) and clinical colors (`Pathogenic` / grouped `P/LP` = `#CA7682`, `Likely pathogenic` = `#E6B1B8`, `Benign` / grouped `B/LB` = `#1D7AAB`, `Likely benign` = `#63A1C4`, `VUS` = `#A0A0A0`, `Conflicting` = `#808080`).
+- **Strict clinical variant filtering (`annotate.py`):** ClinVar benchmarking MUST restrict strictly to single-amino-acid missense variants (rejecting frameshifts/indels/nonsense), report the full gene-wide ClinVar missense inventory (`P`, `P/LP`, `LP`, `VUS`, `Conflicting`, `LB`, `B/LB`, `B`), enforce `clinvar_stars >= min_stars` (default `1★`) consistently across ALL figures (including gnomAD overlays!), and exclude likely splice-altering variants (`SpliceAI DS_max > 0.20`) since transgenic cDNA assays do not measure splicing.
 - **Lazy Matplotlib imports (`plotting.py`):** Keep `matplotlib` imported inside plotting helpers with `matplotlib.use("Agg")` so CLI startup and non-plotting commands remain instant and headless-safe.
 - **Offline deterministic tests (`tests/test_dms_basic_analysis.py`):** Every new analysis feature or bug fix must add a deterministic offline test (zero live HTTP calls) and pass `MPLCONFIGDIR=/tmp/mpl_cache uv run pytest -v`.

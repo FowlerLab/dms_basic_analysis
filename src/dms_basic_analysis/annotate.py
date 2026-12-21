@@ -113,11 +113,13 @@ def parse_clinvar_star_rating(review_status: str | None) -> int:
     return 0
 
 
-def classify_clinvar_significance(clinsig: str | None) -> str:
+def classify_clinvar_significance(clinsig: Any) -> str:
     """Normalize ClinVar clinical significance string into P/LP, B/LB, VUS, Conflicting, Other."""
-    if not clinsig:
+    if clinsig is None or (isinstance(clinsig, float) and np.isnan(clinsig)):
         return "Other"
-    s = clinsig.strip().lower()
+    s = str(clinsig).strip().lower()
+    if not s or s == "nan":
+        return "Other"
     if "conflicting" in s:
         return "Conflicting"
     if "uncertain" in s:
@@ -126,6 +128,32 @@ def classify_clinvar_significance(clinsig: str | None) -> str:
         return "P/LP"
     if "benign" in s and "pathogenic" not in s:
         return "B/LB"
+    return "Other"
+
+
+def classify_clinvar_exact(clinsig: Any) -> str:
+    """Map raw ClinVar clinical significance to exact subcategory (P, P/LP, LP, VUS, Conflicting, LB, B/LB, B, Other)."""
+    if clinsig is None or (isinstance(clinsig, float) and np.isnan(clinsig)):
+        return "Other"
+    s = str(clinsig).strip().lower()
+    if not s or s == "nan":
+        return "Other"
+    if "conflicting" in s:
+        return "Conflicting"
+    if "uncertain" in s:
+        return "VUS"
+    if "pathogenic" in s and "benign" not in s:
+        if "likely" in s and "/" in s:
+            return "Pathogenic/Likely pathogenic"
+        if "likely" in s:
+            return "Likely pathogenic"
+        return "Pathogenic"
+    if "benign" in s and "pathogenic" not in s:
+        if "likely" in s and "/" in s:
+            return "Benign/Likely benign"
+        if "likely" in s:
+            return "Likely benign"
+        return "Benign"
     return "Other"
 
 
@@ -763,6 +791,7 @@ def _deduplicate_clinvar_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
         "clinvar_id",
         "clinvar_genomic_id",
         "clinvar_sig_raw",
+        "clinvar_sig_exact",
         "clinvar_class",
         "clinvar_stars",
         "clinvar_review_status",
@@ -773,6 +802,7 @@ def _deduplicate_clinvar_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
     df = pd.DataFrame(rows)
     if "clinvar_spliceai_ds_max" not in df.columns:
         df["clinvar_spliceai_ds_max"] = np.nan
+    df["clinvar_sig_exact"] = [classify_clinvar_exact(s) for s in df["clinvar_sig_raw"]]
     # Priority when multiple nucleotide changes map to the same AA substitution:
     # highest stars first, then P/LP > B/LB > VUS > Conflicting > Other, then having genomic_id
     prio = {"P/LP": 4, "B/LB": 3, "VUS": 2, "Conflicting": 1, "Other": 0}
@@ -785,6 +815,63 @@ def _deduplicate_clinvar_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     return df[cols]
+
+
+def summarize_clinvar_inventory(
+    cv_all: pd.DataFrame,
+    scored_variants: set[str],
+    *,
+    min_stars: int = 1,
+    max_spliceai: float = 0.20,
+) -> dict[str, Any]:
+    """Summarize total gene-wide missense ClinVar inventory across every filtering step."""
+    cat_order = [
+        "Pathogenic",
+        "Pathogenic/Likely pathogenic",
+        "Likely pathogenic",
+        "VUS",
+        "Conflicting",
+        "Likely benign",
+        "Benign/Likely benign",
+        "Benign",
+        "Other",
+    ]
+    if cv_all.empty:
+        return {"min_stars": min_stars, "max_spliceai": max_spliceai, "rows": [], "totals": {}}
+
+    df = cv_all.copy()
+    if "clinvar_sig_exact" not in df.columns:
+        df["clinvar_sig_exact"] = [classify_clinvar_exact(s) for s in df.get("clinvar_sig_raw", [])]
+    stars = pd.to_numeric(df["clinvar_stars"], errors="coerce").fillna(0)
+    sa = pd.to_numeric(df.get("clinvar_spliceai_ds_max"), errors="coerce")
+    pass_star = stars >= min_stars
+    pass_sa = pass_star & (sa.isna() | (sa <= max_spliceai))
+    in_assay = pass_sa & df["variant"].astype(str).isin(scored_variants)
+
+    rows = []
+    for cat in cat_order:
+        m = df["clinvar_sig_exact"] == cat
+        n_tot = int(m.sum())
+        if n_tot == 0:
+            continue
+        rows.append(
+            {
+                "category": cat,
+                "total_clinvar_missense": n_tot,
+                "ge_min_stars": int((m & pass_star).sum()),
+                "pass_spliceai": int((m & pass_sa).sum()),
+                "scored_in_assay": int((m & in_assay).sum()),
+            }
+        )
+    totals = {
+        "total_clinvar_missense": int(len(df)),
+        "excluded_below_min_stars": int((~pass_star).sum()),
+        "ge_min_stars": int(pass_star.sum()),
+        "excluded_spliceai_gt_cutoff": int((pass_star & ~pass_sa).sum()),
+        "pass_spliceai": int(pass_sa.sum()),
+        "scored_in_assay": int(in_assay.sum()),
+    }
+    return {"min_stars": min_stars, "max_spliceai": max_spliceai, "rows": rows, "totals": totals}
 
 
 def fetch_spliceai_vep(
@@ -903,7 +990,7 @@ def compute_clinvar_metrics(
     df: pd.DataFrame,
     *,
     score_col: str = "score_clean",
-    min_stars: int = 2,
+    min_stars: int = 1,
     max_spliceai: float = 0.20,
     low_cutoff: float | None = None,
     high_cutoff: float | None = None,
@@ -916,13 +1003,14 @@ def compute_clinvar_metrics(
         sa_vals = pd.Series(np.nan, index=mis.index, dtype=float)
     is_splice = sa_vals.notna() & (sa_vals > max_spliceai)
 
-    # Audit SpliceAI-excluded clinical variants
+    # Audit SpliceAI-excluded clinical variants at primary star threshold
     sub_all_hi = mis[mis["clinvar_stars"].fillna(-1) >= min_stars]
     excl_hi = sub_all_hi[is_splice.loc[sub_all_hi.index]]
     excluded_splice_list = [
         {
             "variant": str(r.variant),
             "clinvar_class": str(r.clinvar_class),
+            "clinvar_sig_exact": str(getattr(r, "clinvar_sig_exact", r.clinvar_class)),
             "clinvar_stars": int(r.clinvar_stars),
             "spliceai_ds_max": round(float(r.clinvar_spliceai_ds_max), 3),
             "score": round(float(getattr(r, score_col)), 3) if pd.notna(getattr(r, score_col)) else None,
@@ -937,7 +1025,15 @@ def compute_clinvar_metrics(
     vus = sub.loc[sub["clinvar_class"] == "VUS", score_col].dropna()
     conf = sub.loc[sub["clinvar_class"] == "Conflicting", score_col].dropna()
 
-    # Also compute >=1* counts & medians (SpliceAI-filtered) for context
+    # Secondary >=2* summary for high-confidence comparison
+    sub2 = mis[(mis["clinvar_stars"].fillna(-1) >= 2) & (~is_splice)]
+    plp2 = sub2.loc[sub2["clinvar_class"] == "P/LP", score_col].dropna()
+    blb2 = sub2.loc[sub2["clinvar_class"] == "B/LB", score_col].dropna()
+    counts_2star = {
+        k: int((sub2["clinvar_class"] == k).sum()) for k in ("P/LP", "B/LB", "VUS", "Conflicting")
+    }
+
+    # Keep >=1* summary dictionary too for backwards compatibility
     sub1 = mis[(mis["clinvar_stars"].fillna(-1) >= 1) & (~is_splice)]
     plp1 = sub1.loc[sub1["clinvar_class"] == "P/LP", score_col].dropna()
     blb1 = sub1.loc[sub1["clinvar_class"] == "B/LB", score_col].dropna()
@@ -962,6 +1058,7 @@ def compute_clinvar_metrics(
     auc_low, auc_high, auc_abs, mwu_p = _auroc_pair(plp, blb)
     auc_syn_low, auc_syn_high, auc_syn_abs, _ = _auroc_pair(plp, syn)
     auc1_low, auc1_high, auc1_abs, mwu1_p = _auroc_pair(plp1, blb1)
+    auc2_low, auc2_high, auc2_abs, mwu2_p = _auroc_pair(plp2, blb2)
 
     # Determine dominant direction (low vs high vs two-sided) from P/LP median relative to synonymous median
     direction = "low"
@@ -1070,6 +1167,11 @@ def compute_clinvar_metrics(
         "ge_1star_mwu_p": mwu1_p,
         "ge_1star_plp_median": round(float(plp1.median()), 4) if len(plp1) else None,
         "ge_1star_blb_median": round(float(blb1.median()), 4) if len(blb1) else None,
+        "counts_ge_2star": counts_2star,
+        "ge_2star_auroc_plp_vs_blb": (auc2_high if direction == "high" else auc2_low) if auc2_low is not None else None,
+        "ge_2star_mwu_p": mwu2_p,
+        "ge_2star_plp_median": round(float(plp2.median()), 4) if len(plp2) else None,
+        "ge_2star_blb_median": round(float(blb2.median()), 4) if len(blb2) else None,
     }
 
 
@@ -1337,6 +1439,7 @@ def annotate_dataset(
         pass
 
     cv_frames = [f for f in (cv_ncbi, cv_from_gnomad) if not f.empty]
+    cv_merged = pd.DataFrame()
     if cv_frames:
         cv_merged = _deduplicate_clinvar_rows(
             pd.concat(cv_frames, ignore_index=True).to_dict(orient="records")
@@ -1361,7 +1464,7 @@ def annotate_dataset(
         )
         df = df.merge(cv_merged, on="variant", how="left")
     else:
-        for col in ("clinvar_id", "clinvar_genomic_id", "clinvar_sig_raw", "clinvar_class", "clinvar_review_status"):
+        for col in ("clinvar_id", "clinvar_genomic_id", "clinvar_sig_raw", "clinvar_sig_exact", "clinvar_class", "clinvar_review_status"):
             df[col] = ""
         df["clinvar_stars"] = np.nan
         df["clinvar_spliceai_ds_max"] = np.nan
@@ -1520,6 +1623,13 @@ def annotate_dataset(
         max_spliceai=cfg.annotations.clinvar_max_spliceai,
         low_cutoff=low_cutoff,
         high_cutoff=high_cutoff,
+    )
+    scored_mis_set = set(df.loc[df["variant_category"] == "missense", "variant"].astype(str))
+    clinvar_stats["gene_inventory"] = summarize_clinvar_inventory(
+        cv_merged,
+        scored_mis_set,
+        min_stars=cfg.annotations.clinvar_min_stars,
+        max_spliceai=cfg.annotations.clinvar_max_spliceai,
     )
     gnomad_stats = compute_gnomad_metrics(
         df, gnomad_meta.get("constraint", {}), low_cutoff=low_cutoff

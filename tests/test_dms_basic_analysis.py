@@ -9,15 +9,22 @@ import numpy as np
 import pandas as pd
 
 from dms_basic_analysis.annotate import (
+    classify_clinvar_exact,
     classify_clinvar_significance,
     compute_clinvar_metrics,
     compute_gnomad_metrics,
     compute_vep_metrics,
     parse_clinvar_star_rating,
     parse_hgvsp_to_short,
+    summarize_clinvar_inventory,
 )
 from dms_basic_analysis.clustering import AA_ORDER, cluster_positions
 from dms_basic_analysis.config import AnalysisConfig, ClusteringConfig, FilterConfig, ProjectLayout
+from dms_basic_analysis.palette import (
+    CLINVAR_COLORS,
+    get_cluster_colors,
+    get_fowler_diverging_cmap,
+)
 from dms_basic_analysis.plotting import (
     plot_class_and_clinvar_histogram,
     plot_domain_architecture,
@@ -200,6 +207,45 @@ def test_clinvar_gnomad_vep_parsers_and_metrics() -> None:
     assert classify_clinvar_significance("Pathogenic/Likely pathogenic") == "P/LP"
     assert classify_clinvar_significance("Benign") == "B/LB"
     assert classify_clinvar_significance("Conflicting classifications of pathogenicity") == "Conflicting"
+    assert classify_clinvar_exact("Pathogenic") == "Pathogenic"
+    assert classify_clinvar_exact("Pathogenic/Likely pathogenic") == "Pathogenic/Likely pathogenic"
+    assert classify_clinvar_exact("Likely pathogenic") == "Likely pathogenic"
+    assert classify_clinvar_exact("Benign") == "Benign"
+    assert classify_clinvar_exact("Benign/Likely benign") == "Benign/Likely benign"
+    assert classify_clinvar_exact("Likely benign") == "Likely benign"
+    assert classify_clinvar_exact("Uncertain significance") == "VUS"
+    assert classify_clinvar_exact("Conflicting classifications of pathogenicity") == "Conflicting"
+
+    # Palette invariants (Fowler Lab official hexes)
+    assert CLINVAR_COLORS["Pathogenic"] == "#CA7682"
+    assert CLINVAR_COLORS["P/LP"] == "#CA7682"
+    assert CLINVAR_COLORS["Likely pathogenic"] == "#E6B1B8"
+    assert CLINVAR_COLORS["Benign"] == "#1D7AAB"
+    assert CLINVAR_COLORS["B/LB"] == "#1D7AAB"
+    assert CLINVAR_COLORS["Likely benign"] == "#63A1C4"
+    assert CLINVAR_COLORS["VUS"] == "#A0A0A0"
+    cmap = get_fowler_diverging_cmap()
+    assert cmap is not None
+    assert len(get_cluster_colors(5)) == 5
+
+    # Gene-wide inventory funnel
+    raw_cv_df = pd.DataFrame(
+        {
+            "variant": ["A1V", "A2V", "A3V", "A4V", "A5V"],
+            "clinvar_stars": [2, 1, 1, 0, 2],
+            "clinvar_class": ["P/LP", "P/LP", "B/LB", "VUS", "VUS"],
+            "clinvar_sig_exact": ["Pathogenic", "Likely pathogenic", "Likely benign", "VUS", "VUS"],
+            "clinvar_spliceai_ds_max": [0.85, 0.02, 0.01, 0.0, 0.05],
+        }
+    )
+    inv = summarize_clinvar_inventory(raw_cv_df, scored_variants={"A2V", "A3V", "A5V"}, min_stars=1, max_spliceai=0.20)
+    assert inv["totals"]["total_clinvar_missense"] == 5
+    assert inv["totals"]["ge_min_stars"] == 4
+    assert inv["totals"]["pass_spliceai"] == 3
+    assert inv["totals"]["scored_in_assay"] == 3
+    path_row = next(r for r in inv["rows"] if r["category"] == "Pathogenic")
+    assert path_row["total_clinvar_missense"] == 1
+    assert path_row["pass_spliceai"] == 0
 
     df = pd.DataFrame(
         {
@@ -211,8 +257,9 @@ def test_clinvar_gnomad_vep_parsers_and_metrics() -> None:
             "score_clean": [0.35 + 0.02 * i for i in range(10)]
             + [0.95 + 0.02 * i for i in range(10)]
             + [1.0 + 0.01 * i for i in range(10)],
-            "clinvar_stars": [2] * 10 + [2] * 10 + [np.nan] * 10,
+            "clinvar_stars": [2, 1, 1, 2, 1, 2, 1, 1, 2, 1] + [2, 1, 1, 2, 1, 1, 1, 2, 1, 1] + [np.nan] * 10,
             "clinvar_class": ["P/LP"] * 6 + ["VUS"] * 4 + ["B/LB"] * 6 + ["VUS"] * 4 + [""] * 10,
+            "clinvar_sig_exact": ["Pathogenic"] * 3 + ["Likely pathogenic"] * 3 + ["VUS"] * 4 + ["Benign"] * 3 + ["Likely benign"] * 3 + ["VUS"] * 4 + [""] * 10,
             "clinvar_spliceai_ds_max": [0.85] + [0.02] * 19 + [np.nan] * 10,
             "gnomad_af": [0.0] * 10 + [1e-5, 5e-5, 2e-4, 2e-3, 1e-6, 0, 0, 0, 0, 0] + [0.0] * 10,
             "am_pathogenicity": [0.90] * 10 + [0.15] * 6 + [0.85] * 4 + [np.nan] * 10,
@@ -220,12 +267,14 @@ def test_clinvar_gnomad_vep_parsers_and_metrics() -> None:
         }
     )
 
-    cv = compute_clinvar_metrics(df, min_stars=2, max_spliceai=0.20, low_cutoff=0.75)
+    cv = compute_clinvar_metrics(df, min_stars=1, max_spliceai=0.20, low_cutoff=0.75)
     assert cv["n_plp"] == 5  # 1 excluded by SpliceAI > 0.20
     assert cv["n_excluded_spliceai"] == 1
     assert cv["n_blb"] == 6
     assert cv["auroc_plp_vs_blb"] == 1.0
     assert cv["oddspath_pathogenic"] is not None and cv["oddspath_pathogenic"] > 4.0
+    assert cv["counts_ge_2star"]["P/LP"] == 2
+    assert cv["counts_ge_2star"]["B/LB"] == 2
 
     gn = compute_gnomad_metrics(df, {"pLI": 0.99, "oe_lof_upper": 0.15}, low_cutoff=0.75)
     assert gn["n_observed_in_gnomad"] == 5
