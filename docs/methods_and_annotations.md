@@ -41,6 +41,7 @@ Every external query is cached locally under `data/reference/` so subsequent run
 | Annotation | Source & Endpoint | Build / Reference | Local Cache |
 | :--- | :--- | :--- | :--- |
 | Canonical protein sequence & curated domains | [UniProtKB REST API](https://rest.uniprot.org/uniprotkb/) | Canonical UniProt isoform | `uniprot.json` |
+| All-variant GRCh38 SNV coordinate map | [Ensembl REST API](https://rest.ensembl.org/) (`lookup/id` + `sequence/id?type=cds`) | **GRCh38** / MANE Select `ENST` | `<GENE>_mane_snv_map.tsv`, `<GENE>_ensembl_transcript.json` |
 | Predicted protein domains | [EMBL-EBI InterPro REST API](https://www.ebi.ac.uk/interpro/api/) (Pfam / InterPro) | UniProt accession | `interpro_domains.json` |
 | 3D structure (monomer) | [AlphaFold Protein Structure Database API](https://alphafold.ebi.ac.uk/api/prediction/) | AlphaFold DB v6/v4 mmCIF | `AF-<ACC>-F1-model_v*.cif` |
 | Canonical experimental 3D structures | [RCSB PDB](https://files.rcsb.org/download/) | User-specified PDB IDs | `<PDB_ID>.pdb` |
@@ -55,6 +56,7 @@ Every external query is cached locally under `data/reference/` so subsequent run
 Because deep mutational scanning libraries are scored at the **amino-acid substitution level** (`WT{pos}MUT`, e.g., `R369W`), while population, clinical, and splicing databases are indexed at the **genomic nucleotide level** (GRCh38 `chrom-pos-ref-alt`), `annotate.py` enforces strict coordinate normalization and canonical-sequence checks at every join:
 
 1. **Unified GRCh38 genomic coordinates (`chrom-pos-ref-alt`, 1-based VCF):**
+   - **All-variant MANE Select SNV enumeration (`fetch_mane_snv_map`):** Fetches the gene's MANE Select / canonical Ensembl transcript exon boundaries and spliced CDS sequence on GRCh38, verifies exact translation against `canonical_seq`, and deterministically enumerates all 9 single-nucleotide mutations at every codon (`1..L`). Exons are walked in 5'→3' transcription order and reverse-strand (`strand == -1`) alleles are complemented so `grch38_snv_ids` (`chrom-pos-ref-alt`) are always emitted on the GRCh38 forward (`+`) strand alongside `hgvs_c_snvs`, `n_snv_alleles` (`1`–`6`), and `snv_accessible` (`True` vs. `False` for 2–3 bp MNV-only substitutions).
    - **gnomAD v4:** Queried explicitly with `dataset: gnomad_r4` and `reference_genome: GRCh38`. Both population variants (`variants`) and gnomAD-hosted ClinVar records (`clinvar_variants`) carry native 1-based GRCh38 `variant_id` strings (`chrom-pos-ref-alt`) and MANE Select / canonical Ensembl transcript `hgvsp` annotations.
    - **NCBI ClinVar E-utilities:** Queried with `<GENE>[gene] AND "missense variant"[molecular_consequence]` to capture recent ClinVar submissions that have not yet propagated into gnomAD's periodic ClinVar mirror. Each record's GRCh38 `canonical_spdi` (`NC_0000XX.Y:pos0:ref:alt`, 0-based) is converted to 1-based GRCh38 VCF `chrom-pos-ref-alt` and cross-checked against the `variation_loc` entry where `assembly_name == "GRCh38"`.
    - **SpliceAI via Ensembl VEP:** Any ClinVar GRCh38 coordinate lacking a precomputed `spliceai_ds_max` from gnomAD v4 is batch-queried against Ensembl VEP GRCh38 (`POST /vep/human/region?SpliceAI=1`, 120 variants/batch). Returned `transcript_consequences` are restricted to `SYMBOL == <GENE>`, and `SpliceAI DS_max` is computed as `max(DS_AG, DS_AL, DS_DG, DS_DL)` across acceptor/donor gain and loss scores ([Jaganathan et al., 2019](https://pubmed.ncbi.nlm.nih.gov/30661751/)).
@@ -110,7 +112,17 @@ To capture amino-acid-specific biochemical patterns across positions:
 
 ---
 
-## 7. Project Directory Organization & Run Versioning
+## 7. MaveDB Deposition & Mapped Annotation Retrieval (`mavedb.py`)
+
+`dms-analysis mavedb` integrates directly with the [MaveDB v1 REST API](https://api.mavedb.org/docs):
+
+- **`dms-analysis mavedb export <project_dir>`:** Normalizes clean variant IDs to strict MaveHGVS (`_wt`, `p.Ser2=`, `p.Arg369Trp`, `p.Ser2del`, `p.Gln50Ter`; skipping frameshifts lacking nucleotide coordinates), writes MaveDB-compliant `scores.csv`, `counts.csv` (kept replicates only), `score_columns_metadata.json`, `count_columns_metadata.json`, and pre-populated `deposition_payload.json` (`ExperimentCreate` + `ScoreSetCreate`).
+- **`dms-analysis mavedb upload <project_dir>`:** Authenticates via `X-API-key` read from the `MAVEDB_API_KEY` environment variable (never persisted on disk), resolves an active CC0/CC-BY license via `GET /api/v1/licenses/active`, creates an Experiment (`POST /api/v1/experiments/`) and **private draft** Score Set (`POST /api/v1/score-sets/`), and uploads the CSV/JSON bundle via multipart `POST /api/v1/score-sets/{urn}/variants/data`. It **never** calls `/publish` automatically, writing `mavedb/upload_receipt.json` with the private draft URL for manual review.
+- **`dms-analysis mavedb fetch-annotations <project_dir> [--urn URN]`:** Downloads MaveDB's `/variant-details` (NDJSON containing GA4GH VRS/Cat-VRS IDs and annotations, parsed into `mavedb_variant_summary.tsv`), `/clinical-controls`, and `/gnomad-variants`. Note that per MaveDB's `MappedTriple` specification, protein-only (`hgvs_pro`) deposits populate VRS/protein/ClinVar/gnomAD annotations without fabricating ambiguous `c.`/`g.` fan-outs; for pre-upload genomic coordinates of all SNV-accessible variants, use the local MANE Select SNV columns (`grch38_snv_ids`, `hgvs_c_snvs`, `snv_accessible`) in `variant_scores_annotated.tsv`.
+
+---
+
+## 8. Project Directory Organization & Run Versioning
 
 When additional sequencing runs or updated `seqtoscore` score tables arrive for an existing gene, keep runs lightweight, immutable, and easy to compare by prefixing each analysis directory with `YYYYMMDD_` under `~/projects/<GENE>/`:
 

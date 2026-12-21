@@ -42,6 +42,29 @@ AA3_TO_1: dict[str, str] = {
     "Sec": "U",
 }
 
+AA1_TO_3: dict[str, str] = {v: k for k, v in AA3_TO_1.items()}
+
+_DNA_COMP: dict[str, str] = {"A": "T", "T": "A", "C": "G", "G": "C"}
+
+_CODON_TABLE: dict[str, str] = {
+    "TTT": "F", "TTC": "F", "TTA": "L", "TTG": "L",
+    "CTT": "L", "CTC": "L", "CTA": "L", "CTG": "L",
+    "ATT": "I", "ATC": "I", "ATA": "I", "ATG": "M",
+    "GTT": "V", "GTC": "V", "GTA": "V", "GTG": "V",
+    "TCT": "S", "TCC": "S", "TCA": "S", "TCG": "S",
+    "CCT": "P", "CCC": "P", "CCA": "P", "CCG": "P",
+    "ACT": "T", "ACC": "T", "ACA": "T", "ACG": "T",
+    "GCT": "A", "GCC": "A", "GCA": "A", "GCG": "A",
+    "TAT": "Y", "TAC": "Y", "TAA": "*", "TAG": "*",
+    "CAT": "H", "CAC": "H", "CAA": "Q", "CAG": "Q",
+    "AAT": "N", "AAC": "N", "AAA": "K", "AAG": "K",
+    "GAT": "D", "GAC": "D", "GAA": "E", "GAG": "E",
+    "TGT": "C", "TGC": "C", "TGA": "*", "TGG": "W",
+    "CGT": "R", "CGC": "R", "CGA": "R", "CGG": "R",
+    "AGT": "S", "AGC": "S", "AGA": "R", "AGG": "R",
+    "GGT": "G", "GGC": "G", "GGA": "G", "GGG": "G",
+}
+
 _HGVSP_MISSENSE_RE = re.compile(
     r"p\.\(?([A-Z][a-z]{2})(\d+)([A-Z][a-z]{2})\)?(?:$|[^A-Za-z0-9_*])"
 )
@@ -1037,6 +1060,167 @@ def fetch_spliceai_vep(
     return cached
 
 
+def enumerate_cds_snv_coordinates(
+    cds_seq: str,
+    exons: list[dict[str, Any]],
+    *,
+    translation_start: int,
+    translation_end: int,
+    chrom: str,
+    strand: int,
+    canonical_seq: str,
+) -> pd.DataFrame:
+    """Deterministically enumerate all 1-bp GRCh38 SNVs encoding every AA change on a transcript.
+
+    Handles both forward (+1) and reverse (-1) strand genes; VCF ref/alt alleles are always
+    emitted on the GRCh38 forward (+) strand (1-based `chrom-pos-ref-alt`).
+    """
+    cols = ["variant", "grch38_snv_ids", "hgvs_c_snvs", "n_snv_alleles", "snv_accessible"]
+    cds = cds_seq.strip().upper()
+    if not cds or len(cds) % 3 != 0 or strand not in (1, -1):
+        return pd.DataFrame(columns=cols)
+
+    ordered = sorted(exons, key=lambda e: int(e["start"]), reverse=(strand == -1))
+    cds_gpos: list[int] = []
+    for ex in ordered:
+        es = max(int(ex["start"]), int(translation_start))
+        ee = min(int(ex["end"]), int(translation_end))
+        if es > ee:
+            continue
+        if strand == 1:
+            cds_gpos.extend(range(es, ee + 1))
+        else:
+            cds_gpos.extend(range(ee, es - 1, -1))
+
+    if len(cds_gpos) != len(cds):
+        return pd.DataFrame(columns=cols)
+
+    aa_chars: list[str] = []
+    for i in range(0, len(cds), 3):
+        aa = _CODON_TABLE.get(cds[i : i + 3], "X")
+        if i == len(cds) - 3 and aa == "*":
+            break
+        aa_chars.append(aa)
+    translated = "".join(aa_chars)
+    if canonical_seq and translated != canonical_seq:
+        return pd.DataFrame(columns=cols)
+
+    chrom_clean = str(chrom).replace("chr", "").strip()
+    by_var: dict[str, list[tuple[str, str]]] = {}
+    n_aa = len(translated)
+    for pos in range(1, n_aa + 1):
+        wt_aa = translated[pos - 1]
+        c0 = 3 * (pos - 1)
+        codon = cds[c0 : c0 + 3]
+        for j in range(3):
+            ref_c = codon[j]
+            if ref_c not in _DNA_COMP:
+                continue
+            cds_1based = c0 + j + 1
+            gpos = cds_gpos[c0 + j]
+            for alt_c in ("A", "C", "G", "T"):
+                if alt_c == ref_c:
+                    continue
+                mut_codon = codon[:j] + alt_c + codon[j + 1 :]
+                mut_aa = _CODON_TABLE.get(mut_codon)
+                if not mut_aa:
+                    continue
+                var_key = f"{wt_aa}{pos}{mut_aa}"
+                if strand == 1:
+                    ref_g, alt_g = ref_c, alt_c
+                else:
+                    ref_g, alt_g = _DNA_COMP[ref_c], _DNA_COMP[alt_c]
+                gvid = f"{chrom_clean}-{gpos}-{ref_g}-{alt_g}"
+                hgvs_c = f"c.{cds_1based}{ref_c}>{alt_c}"
+                by_var.setdefault(var_key, []).append((gvid, hgvs_c))
+
+    rows = []
+    for var_key, pairs in by_var.items():
+        pairs_sorted = sorted(set(pairs), key=lambda t: t[0])
+        rows.append(
+            {
+                "variant": var_key,
+                "grch38_snv_ids": ";".join(p[0] for p in pairs_sorted),
+                "hgvs_c_snvs": ";".join(p[1] for p in pairs_sorted),
+                "n_snv_alleles": len(pairs_sorted),
+                "snv_accessible": True,
+            }
+        )
+    return pd.DataFrame(rows, columns=cols)
+
+
+def fetch_mane_snv_map(
+    gene: str,
+    ensembl_transcript_id: str,
+    canonical_seq: str,
+    ref_dir: Path,
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Fetch Ensembl MANE/canonical transcript CDS + exons (GRCh38) and enumerate all 1-bp SNVs."""
+    cols = ["variant", "grch38_snv_ids", "hgvs_c_snvs", "n_snv_alleles", "snv_accessible"]
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    cache_tsv = ref_dir / f"{gene}_mane_snv_map.tsv"
+    meta_json = ref_dir / f"{gene}_ensembl_transcript.json"
+
+    if cache_tsv.exists() and meta_json.exists():
+        meta = json.loads(meta_json.read_text(encoding="utf-8"))
+        return meta, pd.read_csv(cache_tsv, sep="\t")
+
+    tid = (ensembl_transcript_id or "").split(".")[0].strip()
+    if not tid:
+        sym_data = _get_json(
+            f"https://rest.ensembl.org/lookup/symbol/homo_sapiens/{gene}",
+            params={"expand": 1, "content-type": "application/json"},
+        )
+        for tr in sym_data.get("Transcript") or []:
+            if tr.get("is_canonical") == 1:
+                tid = str(tr.get("id") or "")
+                break
+        if not tid and sym_data.get("Transcript"):
+            tid = str(sym_data["Transcript"][0].get("id") or "")
+    if not tid:
+        return {}, pd.DataFrame(columns=cols)
+
+    tx_data = _get_json(
+        f"https://rest.ensembl.org/lookup/id/{tid}",
+        params={"expand": 1, "content-type": "application/json"},
+    )
+    seq_data = _get_json(
+        f"https://rest.ensembl.org/sequence/id/{tid}",
+        params={"type": "cds", "content-type": "application/json"},
+    )
+    cds_seq = str(seq_data.get("seq") or "")
+    transl = tx_data.get("Translation") or {}
+    exons = tx_data.get("Exon") or []
+    chrom = str(tx_data.get("seq_region_name") or "")
+    strand = int(tx_data.get("strand") or 1)
+    t_start = int(transl.get("start") or 0)
+    t_end = int(transl.get("end") or 0)
+
+    snv_df = enumerate_cds_snv_coordinates(
+        cds_seq,
+        exons,
+        translation_start=t_start,
+        translation_end=t_end,
+        chrom=chrom,
+        strand=strand,
+        canonical_seq=canonical_seq,
+    )
+    meta = {
+        "ensembl_transcript_id": tid,
+        "assembly": "GRCh38",
+        "chrom": chrom,
+        "strand": strand,
+        "translation_start": t_start,
+        "translation_end": t_end,
+        "n_exons": len(exons),
+        "cds_length_nt": len(cds_seq),
+        "n_variants_snv_accessible": int(len(snv_df)),
+    }
+    meta_json.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    snv_df.to_csv(cache_tsv, sep="\t", index=False)
+    return meta, snv_df
+
+
 def fetch_canonical_pdbs(
     canonical_pdbs: list[dict[str, Any]],
     ref_dir: Path,
@@ -1593,6 +1777,36 @@ def annotate_dataset(
         df["gnomad_ac"] = 0
         df["gnomad_hom"] = 0
 
+    # MANE Select / canonical Ensembl transcript GRCh38 SNV coordinate enumeration
+    genomic_meta: dict[str, Any] = {}
+    mane_tid = (gnomad_meta.get("mane_transcript_id") or enst or "").split(".")[0].strip()
+    if cfg.annotations.fetch_genomic_coords:
+        try:
+            genomic_meta, snv_df = fetch_mane_snv_map(
+                gene, mane_tid, canonical_seq, layout.data_reference
+            )
+            if not snv_df.empty:
+                df = df.merge(snv_df, on="variant", how="left")
+                df["grch38_snv_ids"] = df["grch38_snv_ids"].fillna("")
+                df["hgvs_c_snvs"] = df["hgvs_c_snvs"].fillna("")
+                df["n_snv_alleles"] = df["n_snv_alleles"].fillna(0).astype(int)
+                df["snv_accessible"] = df["snv_accessible"].fillna(False).astype(bool)
+            else:
+                df["grch38_snv_ids"] = ""
+                df["hgvs_c_snvs"] = ""
+                df["n_snv_alleles"] = 0
+                df["snv_accessible"] = False
+        except Exception:
+            df["grch38_snv_ids"] = ""
+            df["hgvs_c_snvs"] = ""
+            df["n_snv_alleles"] = 0
+            df["snv_accessible"] = False
+    else:
+        df["grch38_snv_ids"] = ""
+        df["hgvs_c_snvs"] = ""
+        df["n_snv_alleles"] = 0
+        df["snv_accessible"] = False
+
     # ClinVar: merge NCBI ClinVar (or skill JSON) with gnomAD's ClinVar table (keeping higher-star entry)
     cv_ncbi = pd.DataFrame()
     try:
@@ -1800,6 +2014,15 @@ def annotate_dataset(
     )
     vep_stats = compute_vep_metrics(df, low_cutoff=low_cutoff)
 
+    mis_snv_acc = int(df.loc[df["variant_category"] == "missense", "snv_accessible"].sum()) if "snv_accessible" in df.columns else 0
+    mis_total_n = int((df["variant_category"] == "missense").sum())
+    genomic_summary = {
+        **genomic_meta,
+        "n_scored_missense_snv_accessible": mis_snv_acc,
+        "n_scored_missense_mnv_only": mis_total_n - mis_snv_acc,
+        "frac_scored_missense_snv_accessible": round(mis_snv_acc / max(mis_total_n, 1), 4) if mis_total_n else None,
+    }
+
     summary = {
         "uniprot": {
             "uniprot_id": uniprot_id,
@@ -1812,6 +2035,7 @@ def annotate_dataset(
             "pdbs": up_info["pdbs"][:10],
             "function_summary": up_info["function_summary"],
         },
+        "genomic_mapping": genomic_summary,
         "structure": {**struct_stats, "canonical_pdbs": canonical_pdbs_downloaded},
         "clinvar": clinvar_stats,
         "gnomad": gnomad_stats,

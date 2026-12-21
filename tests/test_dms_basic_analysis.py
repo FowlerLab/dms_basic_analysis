@@ -15,6 +15,7 @@ from dms_basic_analysis.annotate import (
     compute_clinvar_metrics,
     compute_gnomad_metrics,
     compute_vep_metrics,
+    enumerate_cds_snv_coordinates,
     parse_clinvar_star_rating,
     parse_hgvsp_to_short,
     parse_spdi_to_grch38_vid,
@@ -22,6 +23,13 @@ from dms_basic_analysis.annotate import (
 )
 from dms_basic_analysis.clustering import AA_ORDER, cluster_positions
 from dms_basic_analysis.config import AnalysisConfig, ClusteringConfig, FilterConfig, ProjectLayout
+from dms_basic_analysis.mavedb import (
+    export_mavedb_bundle,
+    fetch_mavedb_annotations,
+    parse_variant_details_ndjson,
+    to_mavehgvs_pro,
+    upload_mavedb_draft,
+)
 from dms_basic_analysis.palette import (
     CLINVAR_COLORS,
     get_cluster_colors,
@@ -413,3 +421,157 @@ def test_structure_clustering_plots_and_report_end_to_end(tmp_path: Path) -> Non
     html_txt = html_path.read_text(encoding="utf-8")
     assert "3Dmol" in html_txt and "data:image/png;base64," in html_txt
     assert "layer-btn" in html_txt and "clinvar" in html_txt
+
+
+def test_mane_snv_coordinate_enumeration_both_strands() -> None:
+    # 3-aa protein: M(ATG) A(GCT) R(CGT) + stop(TAA) -> CDS len 12 split across 2 exons
+    cds = "ATGGCTCGTTAA"
+    # Forward (+1) strand: Exon 1 = 100..105 (ATG GCT), Exon 2 = 200..205 (CGT TAA)
+    exons_fwd = [{"start": 95, "end": 105}, {"start": 200, "end": 210}]
+    df_fwd = enumerate_cds_snv_coordinates(
+        cds,
+        exons_fwd,
+        translation_start=100,
+        translation_end=205,
+        chrom="12",
+        strand=1,
+        canonical_seq="MAR",
+    )
+    # R3W: CGT -> TGG is 2 bp (MNV-only, NOT in df_fwd), R3C: CGT -> TGT (pos 200 C>T)
+    assert "R3W" not in set(df_fwd["variant"])
+    r3c = df_fwd[df_fwd["variant"] == "R3C"].iloc[0]
+    assert r3c["grch38_snv_ids"] == "12-200-C-T"
+    assert r3c["hgvs_c_snvs"] == "c.7C>T"
+    assert int(r3c["n_snv_alleles"]) == 1
+    # Synonymous A2A: GCT -> GCA/GCC/GCG at pos 105 (3 alleles)
+    a2a = df_fwd[df_fwd["variant"] == "A2A"].iloc[0]
+    assert int(a2a["n_snv_alleles"]) == 3
+
+    # Reverse (-1) strand: Exon 1 (5' CDS) = 200..205 (indices 0..5 -> 205..200), Exon 2 (3' CDS) = 100..105 (indices 6..11 -> 105..100)
+    exons_rev = [{"start": 100, "end": 105}, {"start": 200, "end": 205}]
+    df_rev = enumerate_cds_snv_coordinates(
+        cds,
+        exons_rev,
+        translation_start=100,
+        translation_end=205,
+        chrom="17",
+        strand=-1,
+        canonical_seq="MAR",
+    )
+    # R3C: CDS index 6 is genomic pos 105; CDS C>T -> forward-strand G>A!
+    r3c_rev = df_rev[df_rev["variant"] == "R3C"].iloc[0]
+    assert r3c_rev["grch38_snv_ids"] == "17-105-G-A"
+    assert r3c_rev["hgvs_c_snvs"] == "c.7C>T"
+
+
+def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None:
+    assert to_mavehgvs_pro("WT", variant_category="WT") == "_wt"
+    assert to_mavehgvs_pro("R369W", variant_category="missense") == "p.Arg369Trp"
+    assert to_mavehgvs_pro("S2S", variant_category="synonymous") == "p.Ser2="
+    assert to_mavehgvs_pro("S2-", variant_category="3nt deletion") == "p.Ser2del"
+    assert to_mavehgvs_pro("Q50*", variant_category="nonsense") == "p.Gln50Ter"
+    assert to_mavehgvs_pro("E10fs", variant_category="frameshift") is None
+
+    layout = ProjectLayout.from_root(tmp_path / "ETV6_TEST")
+    layout.ensure_dirs()
+    cfg = AnalysisConfig(project_dir=str(layout.root))
+    cfg.protein.gene = "ETV6"
+    cfg.protein.uniprot_id = "P41212"
+    cfg.assay.construct_tag = "N-term 3xFlag-MCP"
+    cfg.save(layout.config_path)
+
+    clean_df = pd.DataFrame(
+        {
+            "variant": ["WT", "R369W", "S2S", "S2-", "E10fs"],
+            "variant_category": ["WT", "missense", "synonymous", "3nt deletion", "frameshift"],
+            "score_clean": [1.0, 2.48, 1.02, 0.90, 0.40],
+            "score_clean_se": [0.0, 0.08, 0.03, 0.05, 0.10],
+            "score_clean_sd": [0.0, 0.11, 0.04, 0.07, 0.14],
+            "score_clean_n_reps": [2, 2, 2, 2, 2],
+            "mean_quant_barcodes_clean": [50.0, 14.0, 12.0, 10.0, 8.0],
+            "count_Flag_1": [1000, 500, 400, 300, 100],
+            "count_HT_1": [1000, 200, 400, 320, 250],
+        }
+    )
+    clean_df.to_csv(layout.data_processed / "variant_scores_clean.tsv", sep="\t", index=False)
+    (layout.data_processed / "filter_audit.json").write_text(
+        json.dumps({"kept_replicates": [1, 2], "excluded_replicates": [3]}),
+        encoding="utf-8",
+    )
+    (layout.data_reference / "uniprot.json").write_text(
+        json.dumps({"sequence": {"value": "MS" + "A" * 10}}),
+        encoding="utf-8",
+    )
+
+    bundle = export_mavedb_bundle(cfg, layout, license_id=1)
+    assert bundle["n_variants_exported"] == 4  # frameshift skipped cleanly
+    assert bundle["n_variants_skipped"] == 1
+    assert Path(bundle["scores_csv"]).exists() and Path(bundle["counts_csv"]).exists()
+
+    # Offline mocked requests.Session verifying exact headers, private draft creation, and zero /publish call
+    class _FakeResp:
+        def __init__(self, payload: object = None, text: str = "", ok: bool = True) -> None:
+            self._payload = payload
+            self.text = text
+            self.ok = ok
+
+        def raise_for_status(self) -> None:
+            if not self.ok:
+                raise RuntimeError("HTTP error")
+
+        def json(self) -> object:
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict]] = []
+
+        def get(self, url: str, headers: dict | None = None, timeout: int = 30) -> _FakeResp:
+            self.calls.append(("GET", url, headers or {}))
+            if url.endswith("/licenses/active"):
+                return _FakeResp([{"id": 5, "shortName": "CC0 1.0"}])
+            if url.endswith("/variant-details"):
+                nd = json.dumps(
+                    {
+                        "urn": "urn:mavedb:00000099-a-1#1",
+                        "targetHgvs": "p.Arg369Trp",
+                        "referenceHgvs": "NP_001978.1:p.Arg369Trp",
+                        "assayLevel": "protein",
+                        "mapped": {"protein": {"hgvs": "NP_001978.1:p.Arg369Trp"}},
+                        "clingenAlleleId": "CA12345",
+                        "preMapped": {"id": "ga4gh:VA.pre"},
+                        "postMapped": {"id": "ga4gh:VA.post"},
+                    }
+                )
+                return _FakeResp(text=nd + "\n")
+            if url.endswith("/clinical-controls"):
+                return _FakeResp({"controls": []})
+            if url.endswith("/gnomad-variants"):
+                return _FakeResp({"variants": []})
+            return _FakeResp({"urn": "urn:mavedb:00000099-a-1", "private": True, "processingState": "completed", "mappingState": "completed"})
+
+        def post(self, url: str, json: object = None, files: object = None, headers: dict | None = None, timeout: int = 60) -> _FakeResp:
+            self.calls.append(("POST", url, headers or {}))
+            assert "/publish" not in url  # Strict invariant: never auto-publish
+            if url.endswith("/experiments/"):
+                return _FakeResp({"urn": "urn:mavedb:00000099-a"})
+            if url.endswith("/score-sets/"):
+                return _FakeResp({"urn": "urn:mavedb:00000099-a-1", "private": True})
+            if url.endswith("/variants/data"):
+                return _FakeResp({"urn": "urn:mavedb:00000099-a-1", "private": True, "processingState": "completed", "mappingState": "completed"})
+            return _FakeResp({})
+
+    fake = _FakeSession()
+    receipt = upload_mavedb_draft(cfg, layout, api_key="secret-test-key", poll_seconds=0, session=fake)  # type: ignore[arg-type]
+    assert receipt["score_set_urn"] == "urn:mavedb:00000099-a-1"
+    assert receipt["private"] is True
+    assert any(h.get("X-API-key") == "secret-test-key" for _, _, h in fake.calls)
+    # Verify API key is NEVER written to receipt on disk
+    receipt_disk = (layout.root / "mavedb" / "upload_receipt.json").read_text(encoding="utf-8")
+    assert "secret-test-key" not in receipt_disk
+
+    ann = fetch_mavedb_annotations("urn:mavedb:00000099-a-1", layout.root / "mavedb" / "annotations", api_key="secret-test-key", session=fake)  # type: ignore[arg-type]
+    assert ann["n_mapped_variants"] == 1
+    parsed = parse_variant_details_ndjson(Path(ann["variant_details_ndjson"]).read_text(encoding="utf-8"))
+    assert parsed.iloc[0]["clingen_allele_id"] == "CA12345"
+    assert parsed.iloc[0]["post_mapped_vrs_id"] == "ga4gh:VA.post"

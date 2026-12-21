@@ -10,9 +10,11 @@ For full methodological details (formulas, API endpoints, GRCh38 genomic-to-prot
 - **Automated replicate QC & re-aggregation (`filter`):** Audits per-replicate read depth, quantified barcode support, and pairwise *r*/*ρ*; auto-flags outlier replicates; recomputes clean means, SD/SE, 95% Student's *t* CIs, and synonymous 2.5–97.5% classifications strictly on kept replicates.
 - **Cached multi-source annotation (`annotate`):**
   - **Sequence & domains:** UniProtKB canonical isoform + InterPro/Pfam domain boundaries (plus custom config overrides and linear domain cartoon `00_domain_architecture`).
+  - **All-variant GRCh38 SNV coordinate mapping:** Fetches the canonical/MANE Select Ensembl transcript CDS + exon coordinates and deterministically enumerates every 1-bp GRCh38 SNV (`chrom-pos-ref-alt` + `hgvs_c`) encoding each missense, synonymous, and nonsense variant in the library (strand-aware, flagging `snv_accessible` vs. 2–3 bp MNV-only substitutions).
   - **3D structure:** Pure-Python AlphaFold/PDB mmCIF parsing, vectorized Shrake–Rupley RSA/burial, secondary structure, pLDDT, canonical experimental PDB downloads, shaded 3D ribbons (`ribbon3d.py`), and score-projected `.cif`/`.pdb` outputs.
-  - **Clinical & population variation (GRCh38):** Dual-source ClinVar merge (NCBI E-utilities GRCh38 SPDI + gnomAD v4 ClinVar) strictly restricted to canonical single-AA missense variants, reporting the full gene-wide ClinVar inventory across `≥1★` review status and `SpliceAI DS_max ≤ 0.20` (gnomAD v4 + Ensembl VEP `?SpliceAI=1`), paired with `P/LP` vs. `B/LB` ROC curves, AUROC, Mann–Whitney *p*, Brnich OddsPath, and gnomAD v4 allele frequencies & constraint (`pLI`, `LOEUF`, `mis_z`).
+  - **Clinical & population variation (GRCh38):** Dual-source ClinVar merge (NCBI E-utilities GRCh38 SPDI + gnomAD v4 ClinVar) strictly restricted to canonical single-AA missense variants, reporting the full gene-wide ClinVar inventory across `≥1★` review status and `SpliceAI DS_max ≤ 0.20` (gnomAD v4 + Ensembl VEP `?SpliceAI=1`), paired with `P/LP` vs. `B/LB` ROC curves, bidirectional Brnich OddsPath (`BS3` & `PS3` across low & high cutoffs), AUROC, Mann–Whitney *p*, and gnomAD v4 allele frequencies & constraint (`pLI`, `LOEUF`, `mis_z`).
   - **Variant effect predictors:** Full 19×*L* **AlphaMissense** (AlphaFold DB) and SNV-accessible **REVEL** (MyVariant.info / dbNSFP hg38).
+- **MaveDB export, private-draft upload & mapped-annotation retrieval (`mavedb`):** Exports MaveHGVS-compliant `scores.csv`, `counts.csv`, and column metadata JSONs (`dms-analysis mavedb export`), uploads **private drafts** to `api.mavedb.org` using `MAVEDB_API_KEY` (`dms-analysis mavedb upload` — never publishes automatically), and downloads MaveDB `/variant-details` (VRS/Cat-VRS), `/clinical-controls`, and `/gnomad-variants` (`dms-analysis mavedb fetch-annotations`).
 - **Hierarchical position clustering (`cluster`):** Ward's minimum-variance hierarchical clustering across 20-AA substitution profiles, silhouette-optimal *k*, orthogonal categorical cluster colors, biochemical archetype interpretation, and individual per-cluster 3D ribbon maps.
 - **Manuscript-style Variant Effect Map Report (`plot`, `report`):** 8 publication figures (PNG + SVG) using the official Fowler Lab 25-stop diverging palette (**Blue = reduced / LoF**, **White = WT**, **Rose/Wine = increased / GoF**), flowing scientific prose (`narrative.yaml`), numbered main tables (`Table 1`–`Table 7`), Supplementary `Table S1` of all scored ClinVar controls at the bottom, clickable PubMed/PDB/ClinVar/gnomAD citations, and a self-contained HTML report with a unified **interactive multi-layer 3Dmol.js structure viewer**.
 
@@ -33,6 +35,12 @@ uv run dms-analysis init ~/projects/ETV6/20261218_basal \
 
 uv run dms-analysis fetch ~/projects/ETV6/20261218_basal
 MPLCONFIGDIR=/tmp/mpl_cache uv run dms-analysis run ~/projects/ETV6/20261218_basal
+
+# Optional: export MaveDB bundle, upload a private draft, or fetch mapped variant details
+uv run dms-analysis mavedb export ~/projects/ETV6/20261218_basal
+export MAVEDB_API_KEY="<your-mavedb-api-key>"
+uv run dms-analysis mavedb upload ~/projects/ETV6/20261218_basal
+uv run dms-analysis mavedb fetch-annotations ~/projects/ETV6/20261218_basal
 ```
 
 ## Documentation

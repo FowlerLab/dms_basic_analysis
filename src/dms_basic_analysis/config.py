@@ -75,6 +75,7 @@ class AnnotationConfig:
     clinvar_max_spliceai: float = 0.20
     include_clinvar_2star_summary: bool = True
     fetch_gnomad: bool = True
+    fetch_genomic_coords: bool = True
     fetch_alphamissense: bool = True
     fetch_revel: bool = True
     fetch_structure: bool = True

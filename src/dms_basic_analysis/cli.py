@@ -9,6 +9,12 @@ import click
 
 from dms_basic_analysis import __version__
 from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
+from dms_basic_analysis.mavedb import (
+    DEFAULT_MAVEDB_API,
+    export_mavedb_bundle,
+    fetch_mavedb_annotations,
+    upload_mavedb_draft,
+)
 from dms_basic_analysis.pipeline import (
     inspect_raw_scores,
     run_annotate_step,
@@ -183,6 +189,105 @@ def run(project_dir: str, refetch: bool, clinvar_json: str, narrative: str) -> N
     click.echo(f"Completed full DMS basic analysis for {cfg.protein.gene}!")
     click.echo(f"  Markdown report: {out['report_md']}")
     click.echo(f"  HTML report:     {out['report_html']}")
+
+
+@main.group()
+def mavedb() -> None:
+    """Export MaveDB CSV bundles, deposit private drafts, and fetch MaveDB variant details."""
+
+
+@mavedb.command("export")
+@click.argument("project_dir")
+@click.option("--out-dir", default="", help="Output directory (defaults to <project_dir>/mavedb).")
+@click.option("--no-counts", is_flag=True, help="Omit raw channel counts.csv from export.")
+@click.option("--orcid", "orcids", multiple=True, help="Contributor ORCID iD (repeatable).")
+@click.option("--license-id", type=int, default=None, help="Optional MaveDB numeric licenseId.")
+def mavedb_export(
+    project_dir: str,
+    out_dir: str,
+    no_counts: bool,
+    orcids: tuple[str, ...],
+    license_id: int | None,
+) -> None:
+    """Export MaveDB-compliant scores.csv, counts.csv, metadata JSONs, and draft API payloads."""
+    cfg, layout = _load_project(project_dir)
+    res = export_mavedb_bundle(
+        cfg,
+        layout,
+        out_dir=Path(out_dir) if out_dir else None,
+        include_counts=not no_counts,
+        orcid_ids=list(orcids) if orcids else None,
+        license_id=license_id,
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@mavedb.command("upload")
+@click.argument("project_dir")
+@click.option("--api-key", default="", help="MaveDB API key (defaults to MAVEDB_API_KEY env var).")
+@click.option("--experiment-urn", default="", help="Attach to an existing MaveDB experiment URN.")
+@click.option("--license-id", type=int, default=None, help="MaveDB licenseId (auto-resolves CC0/CC-BY if omitted).")
+@click.option("--orcid", "orcids", multiple=True, help="Contributor ORCID iD (repeatable).")
+@click.option("--no-counts", is_flag=True, help="Upload scores.csv only (skip counts.csv).")
+@click.option("--poll-seconds", type=int, default=30, show_default=True, help="Seconds to poll processing/mapping state (0 = no poll).")
+@click.option("--base-url", default=DEFAULT_MAVEDB_API, show_default=True, help="MaveDB API base URL.")
+def mavedb_upload(
+    project_dir: str,
+    api_key: str,
+    experiment_urn: str,
+    license_id: int | None,
+    orcids: tuple[str, ...],
+    no_counts: bool,
+    poll_seconds: int,
+    base_url: str,
+) -> None:
+    """Deposit a PRIVATE DRAFT Experiment + Score Set to MaveDB (never publishes automatically)."""
+    cfg, layout = _load_project(project_dir)
+    try:
+        receipt = upload_mavedb_draft(
+            cfg,
+            layout,
+            api_key=api_key or None,
+            base_url=base_url,
+            experiment_urn=experiment_urn,
+            license_id=license_id,
+            orcid_ids=list(orcids) if orcids else None,
+            include_counts=not no_counts,
+            poll_seconds=poll_seconds,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(receipt, indent=2))
+
+
+@mavedb.command("fetch-annotations")
+@click.argument("project_dir")
+@click.option("--urn", default="", help="Score set URN (defaults to upload_receipt.json in <project_dir>/mavedb/).")
+@click.option("--api-key", default="", help="MaveDB API key (optional for public score sets; defaults to MAVEDB_API_KEY).")
+@click.option("--base-url", default=DEFAULT_MAVEDB_API, show_default=True, help="MaveDB API base URL.")
+def mavedb_fetch_annotations(
+    project_dir: str,
+    urn: str,
+    api_key: str,
+    base_url: str,
+) -> None:
+    """Download MaveDB /variant-details (VRS + annotations), /clinical-controls, and /gnomad-variants."""
+    _cfg, layout = _load_project(project_dir)
+    mave_dir = layout.root / "mavedb"
+    ss_urn = urn.strip()
+    if not ss_urn:
+        receipt_p = mave_dir / "upload_receipt.json"
+        if receipt_p.exists():
+            ss_urn = str(json.loads(receipt_p.read_text(encoding="utf-8")).get("score_set_urn") or "")
+    if not ss_urn:
+        raise click.ClickException("Specify `--urn urn:mavedb:...` or run `dms-analysis mavedb upload` first.")
+    res = fetch_mavedb_annotations(
+        ss_urn,
+        mave_dir / "annotations",
+        api_key=api_key or None,
+        base_url=base_url,
+    )
+    click.echo(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

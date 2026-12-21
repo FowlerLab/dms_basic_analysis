@@ -18,11 +18,12 @@ dms_basic_analysis/
 ├── CLAUDE.md                             # Pointer to AGENTS.md
 ├── README.md                             # User-facing quickstart & feature summary
 ├── src/dms_basic_analysis/
-│   ├── cli.py                            # Click CLI: init, fetch, inspect, filter, annotate, cluster, plot, report, run
+│   ├── cli.py                            # Click CLI: init, fetch, inspect, filter, annotate, cluster, plot, report, run, mavedb
 │   ├── config.py                         # AnalysisConfig dataclasses + YAML I/O + ProjectLayout (`~/projects/<GENE>`)
 │   ├── fetch.py                          # Read-only pull from UW GS cluster (`ssh -o BatchMode=yes` / `rsync`) or local dir
 │   ├── qc_filter.py                      # Replicate correlations, auto outlier-rep detection, re-aggregation & syn classification
-│   ├── annotate.py                       # UniProt/InterPro domains, AlphaFold DB + AlphaMissense, MyVariant/dbNSFP REVEL, gnomAD v4, ClinVar
+│   ├── annotate.py                       # UniProt/InterPro domains, MANE GRCh38 SNV map, AlphaFold DB + AlphaMissense, REVEL, gnomAD v4, ClinVar + SpliceAI
+│   ├── mavedb.py                         # MaveDB MaveHGVS export, private-draft API upload (X-API-key), and /variant-details fetch
 │   ├── structure.py                      # Pure-Python mmCIF parser, vectorized Shrake-Rupley RSA, DSSP-lite 2° structure, B-factor .cif/.pdb writer
 │   ├── clustering.py                     # Position 20-AA profile matrix, Ward hierarchical clustering, silhouette k, biochemical archetype interpretation
 │   ├── palette.py                        # Official Fowler Lab clinical & 25-stop diverging score color palette
