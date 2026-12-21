@@ -16,6 +16,7 @@ from dms_basic_analysis.annotate import (
     compute_vep_metrics,
     parse_clinvar_star_rating,
     parse_hgvsp_to_short,
+    parse_spdi_to_grch38_vid,
     summarize_clinvar_inventory,
 )
 from dms_basic_analysis.clustering import AA_ORDER, cluster_positions
@@ -204,6 +205,15 @@ def test_clinvar_gnomad_vep_parsers_and_metrics() -> None:
     assert parse_clinvar_star_rating("criteria provided, multiple submitters, no conflicts") == 2
     assert parse_clinvar_star_rating("reviewed by expert panel") == 3
     assert parse_clinvar_star_rating("criteria provided, single submitter") == 1
+    assert parse_clinvar_star_rating("no assertion criteria provided") == 0
+    assert parse_clinvar_star_rating("no classification provided") == 0
+    assert (
+        parse_spdi_to_grch38_vid(
+            "NC_000012.12:11885973:T:C",
+            [{"assembly_name": "GRCh38", "chr": "12", "start": "11885974"}],
+        )
+        == "12-11885974-T-C"
+    )
     assert classify_clinvar_significance("Pathogenic/Likely pathogenic") == "P/LP"
     assert classify_clinvar_significance("Benign") == "B/LB"
     assert classify_clinvar_significance("Conflicting classifications of pathogenicity") == "Conflicting"

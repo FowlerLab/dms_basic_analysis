@@ -97,11 +97,15 @@ def parse_hgvsp_to_short(hgvsp: str | None) -> str | None:
     return f"{wt}{pos}{mut}"
 
 
-def parse_clinvar_star_rating(review_status: str | None) -> int:
+def parse_clinvar_star_rating(review_status: Any) -> int:
     """Map ClinVar review status string to 0-4 gold stars."""
-    if not review_status:
+    if review_status is None or (isinstance(review_status, float) and np.isnan(review_status)):
         return 0
-    s = review_status.strip().lower()
+    s = str(review_status).strip().lower()
+    if not s or s == "nan":
+        return 0
+    if "no assertion" in s or "no classification" in s or "no interpretation" in s:
+        return 0
     if "practice guideline" in s:
         return 4
     if "reviewed by expert panel" in s:
@@ -111,6 +115,55 @@ def parse_clinvar_star_rating(review_status: str | None) -> int:
     if "criteria provided" in s:
         return 1
     return 0
+
+
+def parse_spdi_to_grch38_vid(
+    canonical_spdi: str | None,
+    variation_locs: list[dict[str, Any]] | None = None,
+) -> str:
+    """Convert NCBI ClinVar GRCh38 SPDI (0-based) + variation_loc into 1-based GRCh38 chrom-pos-ref-alt."""
+    chrom = ""
+    pos_loc = ""
+    for loc in variation_locs or []:
+        if str(loc.get("assembly_name") or "").upper() == "GRCH38":
+            chrom = str(loc.get("chr") or "").strip().replace("chr", "")
+            pos_loc = str(loc.get("start") or "").strip()
+            break
+    if not canonical_spdi or ":" not in str(canonical_spdi):
+        return ""
+    parts = str(canonical_spdi).strip().split(":")
+    if len(parts) != 4:
+        return ""
+    seq_acc, pos0_s, ref_a, alt_a = parts
+    if not ref_a or not alt_a:
+        return ""
+    try:
+        pos1 = int(pos0_s) + 1
+    except ValueError:
+        return ""
+    if not chrom:
+        # Derive chromosome from RefSeq GRCh38 NC_ accession (NC_000001..22, 23=X, 24=Y, 12920=M)
+        m_nc = re.match(r"^NC_0*(\d+)\.", seq_acc)
+        if m_nc:
+            num = int(m_nc.group(1))
+            if 1 <= num <= 22:
+                chrom = str(num)
+            elif num == 23:
+                chrom = "X"
+            elif num == 24:
+                chrom = "Y"
+            elif num == 12920:
+                chrom = "M"
+    if not chrom:
+        return ""
+    # Sanity-check against GRCh38 variation_loc start when present for SNVs
+    if pos_loc and len(ref_a) == 1 and len(alt_a) == 1:
+        try:
+            if abs(int(pos_loc) - pos1) > 1:
+                pos1 = int(pos_loc)
+        except ValueError:
+            pass
+    return f"{chrom}-{pos1}-{ref_a}-{alt_a}"
 
 
 def classify_clinvar_significance(clinsig: Any) -> str:
@@ -748,9 +801,16 @@ def fetch_clinvar_ncbi(
                 germline = item.get("germline_classification") or {}
                 csig = germline.get("description") or (item.get("clinical_significance") or {}).get("description", "")
                 rstat = germline.get("review_status") or (item.get("clinical_significance") or {}).get("review_status", "")
+                vset = item.get("variation_set") or []
+                v0 = vset[0] if (isinstance(vset, list) and vset and isinstance(vset[0], dict)) else {}
+                genomic_id = parse_spdi_to_grch38_vid(
+                    v0.get("canonical_spdi"),
+                    v0.get("variation_loc"),
+                )
                 records.append(
                     {
                         "variant_id": str(uid),
+                        "genomic_id": genomic_id,
                         "title": item.get("title", ""),
                         "clinical_significance": csig,
                         "review_status": rstat,
@@ -773,7 +833,7 @@ def fetch_clinvar_ncbi(
             {
                 "variant": short,
                 "clinvar_id": str(rec.get("variant_id") or ""),
-                "clinvar_genomic_id": "",
+                "clinvar_genomic_id": str(rec.get("genomic_id") or ""),
                 "clinvar_sig_raw": csig,
                 "clinvar_class": classify_clinvar_significance(csig),
                 "clinvar_stars": parse_clinvar_star_rating(rstat),
@@ -803,17 +863,39 @@ def _deduplicate_clinvar_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
     if "clinvar_spliceai_ds_max" not in df.columns:
         df["clinvar_spliceai_ds_max"] = np.nan
     df["clinvar_sig_exact"] = [classify_clinvar_exact(s) for s in df["clinvar_sig_raw"]]
+    # Re-parse stars cleanly when review_status is present (guards against stale cached tables)
+    if "clinvar_review_status" in df.columns:
+        df["clinvar_stars"] = [
+            parse_clinvar_star_rating(rs) if (rs is not None and str(rs).strip() and str(rs).lower() != "nan") else int(st)
+            for rs, st in zip(df["clinvar_review_status"], df["clinvar_stars"].fillna(0))
+        ]
     # Priority when multiple nucleotide changes map to the same AA substitution:
     # highest stars first, then P/LP > B/LB > VUS > Conflicting > Other, then having genomic_id
     prio = {"P/LP": 4, "B/LB": 3, "VUS": 2, "Conflicting": 1, "Other": 0}
     df["_prio"] = df["clinvar_class"].map(prio).fillna(0)
-    df["_has_gid"] = df["clinvar_genomic_id"].fillna("").astype(str).str.len().gt(0).astype(int)
+    df["_has_gid"] = df["clinvar_genomic_id"].fillna("").astype(str).str.strip().ne("").astype(int)
+    df["_has_sa"] = pd.to_numeric(df["clinvar_spliceai_ds_max"], errors="coerce").notna().astype(int)
+    # Preserve best available genomic_id & spliceai per variant if winning row is missing them
+    gid_fallback = (
+        df[df["_has_gid"] == 1].groupby("variant")["clinvar_genomic_id"].first().to_dict()
+    )
+    sa_fallback = (
+        df[df["_has_sa"] == 1].groupby("variant")["clinvar_spliceai_ds_max"].first().to_dict()
+    )
     df = (
-        df.sort_values(["clinvar_stars", "_prio", "_has_gid"], ascending=[False, False, False])
+        df.sort_values(["clinvar_stars", "_prio", "_has_gid", "_has_sa"], ascending=[False, False, False, False])
         .drop_duplicates(subset=["variant"], keep="first")
-        .drop(columns=["_prio", "_has_gid"])
+        .drop(columns=["_prio", "_has_gid", "_has_sa"])
         .reset_index(drop=True)
     )
+    df["clinvar_genomic_id"] = [
+        str(g).strip() if (g is not None and str(g).strip() and str(g).lower() != "nan") else gid_fallback.get(v, "")
+        for v, g in zip(df["variant"], df["clinvar_genomic_id"])
+    ]
+    df["clinvar_spliceai_ds_max"] = [
+        s if pd.notna(s) else sa_fallback.get(v, np.nan)
+        for v, s in zip(df["variant"], df["clinvar_spliceai_ds_max"])
+    ]
     return df[cols]
 
 

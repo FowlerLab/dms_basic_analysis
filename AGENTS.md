@@ -33,23 +33,26 @@ dms_basic_analysis/
 ├── tests/
 │   └── test_dms_basic_analysis.py        # Fast deterministic offline unit + end-to-end tests
 └── docs/
-    └── agentic_interview_workflow.md     # Detailed interview questions, narrative.yaml schema & report rubric
+    ├── methods_and_annotations.md        # Publication-grade methods: QC math, APIs, GRCh38 coordinate handling, RSA, clustering & OddsPath
+    └── agentic_interview_workflow.md     # Detailed interview questions, manuscript-prose narrative.yaml schema & report rubric
 ```
 
-## 3. Standard Project Directory Layout (`~/projects/<GENE>/`)
+## 3. Standard Project Directory Layout (`~/projects/<GENE>/<YYYYMMDD_label>/`)
+
+For new sequencing runs or updated score tables on the same gene, create a new `YYYYMMDD_<label>` subdirectory under `~/projects/<GENE>/` (optionally maintaining a `latest` symlink) so every analysis snapshot remains immutable and reproducible:
 
 ```text
-~/projects/<GENE>/
+~/projects/<GENE>/<YYYYMMDD_label>/
 ├── analysis_config.yaml                  # Reproducible config captured from agent interview
 ├── data/
 │   ├── raw/                              # Read-only pulled seqtoscore files (variant_scores.tsv, excluded_variants.tsv, provenance.json, qc_summary.json)
-│   ├── reference/                        # Cached UniProt/InterPro, AlphaFold .cif, AlphaMissense CSV, REVEL TSV, gnomAD JSON, ClinVar TSV
+│   ├── reference/                        # Cached UniProt/InterPro, AlphaFold .cif, AlphaMissense CSV, REVEL TSV, gnomAD JSON, ClinVar TSV, SpliceAI TSV, PDBs
 │   └── processed/                        # variant_scores_clean.tsv, filter_audit.json, variant_scores_annotated.tsv, position_summary.tsv,
 │                                         # position_clusters.tsv, position_clusters_summary.json, annotation_summary.json,
 │                                         # <GENE>_structure_scores.cif, <GENE>_structure_scores.pdb
-├── figures/                              # 01_qc_replicates through 07_position_clustering (.png + .svg)
+├── figures/                              # 00_domain_architecture through 07_position_clustering (.png + .svg)
 └── report/
-    ├── narrative.yaml                    # Agent-curated protein background, assay interpretation, takeaways & verified literature cites
+    ├── narrative.yaml                    # Agent-curated manuscript-style prose & verified literature cites
     ├── <GENE>_variant_effect_map_report.md
     └── <GENE>_variant_effect_map_report.html
 ```
@@ -122,7 +125,8 @@ When a user asks you to analyze a new DMS dataset, **do not dump a long question
 
 - **Re-aggregation math (`qc_filter.py`):** Dropping an outlier replicate recomputes `score_clean`, `score_clean_sd`, `score_clean_se`, 95% Student's *t* CI, `score_clean_n_reps`, `mean_quant_barcodes_clean`, and synonymous 2.5–97.5% classification strictly from the kept replicates.
 - **Canonical sequence verification (`annotate.py`):** Every ClinVar, gnomAD, and MyVariant/dbNSFP REVEL missense mapping MUST verify `canonical_seq[pos - 1] == wt_aa` before joining, preventing silent off-by-one or alternative-isoform mismatches.
-- **Fowler Lab color convention (`palette.py`, `plotting.py`, `report.py`):** Always use the official Fowler Lab palette: 25-stop diverging ramp (`#176082` deep steel blue for reduced/LoF → `#FAF9FA`/`#E0E0E0` neutral WT → `#3A060D` deep wine red for increased/GoF) and clinical colors (`Pathogenic` / grouped `P/LP` = `#CA7682`, `Likely pathogenic` = `#E6B1B8`, `Benign` / grouped `B/LB` = `#1D7AAB`, `Likely benign` = `#63A1C4`, `VUS` = `#A0A0A0`, `Conflicting` = `#808080`).
-- **Strict clinical variant filtering (`annotate.py`):** ClinVar benchmarking MUST restrict strictly to single-amino-acid missense variants (rejecting frameshifts/indels/nonsense), report the full gene-wide ClinVar missense inventory (`P`, `P/LP`, `LP`, `VUS`, `Conflicting`, `LB`, `B/LB`, `B`), enforce `clinvar_stars >= min_stars` (default `1★`) consistently across ALL figures (including gnomAD overlays!), and exclude likely splice-altering variants (`SpliceAI DS_max > 0.20`) since transgenic cDNA assays do not measure splicing.
+- **Fowler Lab color convention (`palette.py`, `plotting.py`, `report.py`):** Always use the official Fowler Lab palette: 25-stop diverging ramp (`#176082` deep steel blue for reduced/LoF → `#FAF9FA`/`#E0E0E0` neutral WT → `#3A060D` deep wine red for increased/GoF), exact clinical colors (`Pathogenic` / grouped `P/LP` = `#CA7682`, `Likely pathogenic` = `#E6B1B8`, `Benign` / grouped `B/LB` = `#1D7AAB`, `Likely benign` = `#63A1C4`, `VUS` = `#A0A0A0`, `Conflicting` = `#808080`), and orthogonal categorical cluster colors (`#1A936F`, `#739E2B`, `#E08E1B`, `#7353BA`, `#C23B8A`).
+- **Strict clinical variant filtering & GRCh38 coordinates (`annotate.py`):** ClinVar benchmarking MUST restrict strictly to single-amino-acid missense variants (rejecting frameshifts/indels/nonsense), preserve GRCh38 `chrom-pos-ref-alt` coordinates from both gnomAD v4 and NCBI ClinVar `canonical_spdi`, map `"no assertion criteria provided"` strictly to `0★`, report the full gene-wide ClinVar missense inventory (`P`, `P/LP`, `LP`, `VUS`, `Conflicting`, `LB`, `B/LB`, `B`), enforce `clinvar_stars >= min_stars` (default `1★`) consistently across ALL figures (including gnomAD overlays!), and exclude likely splice-altering variants (`SpliceAI DS_max > 0.20`) since transgenic cDNA assays do not measure splicing.
+- **Manuscript prose report style (`report.py`):** Write `narrative.yaml` in cohesive scientific paragraphs (zero bullet lists in body prose), integrate numbered main tables (`Table 1`–`Table 7`) and figures (`Figure 1`–`Figure 8`), include a `P/LP` vs. `B/LB` ROC curve in Figure 6, and place the complete scored ClinVar control table at the bottom as Supplementary `Table S1` (`#table-s1`).
 - **Lazy Matplotlib imports (`plotting.py`):** Keep `matplotlib` imported inside plotting helpers with `matplotlib.use("Agg")` so CLI startup and non-plotting commands remain instant and headless-safe.
 - **Offline deterministic tests (`tests/test_dms_basic_analysis.py`):** Every new analysis feature or bug fix must add a deterministic offline test (zero live HTTP calls) and pass `MPLCONFIGDIR=/tmp/mpl_cache uv run pytest -v`.
