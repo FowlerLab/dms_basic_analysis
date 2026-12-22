@@ -194,19 +194,6 @@ def build_analysis_provenance(cfg: AnalysisConfig, layout: ProjectLayout) -> dic
     ann = _load_json_safe(layout.data_processed / "annotation_summary.json")
     cl = _load_json_safe(layout.data_processed / "position_clusters_summary.json")
     mave_rec = _load_json_safe(layout.root / "mavedb" / "upload_receipt.json")
-    if not mave_rec.get("score_set_urn"):
-        ss_stat = _load_json_safe(layout.root / "mavedb" / "annotations" / "score_set_status.json")
-        if ss_stat.get("urn"):
-            urn = str(ss_stat["urn"])
-            exp_obj = ss_stat.get("experiment") or {}
-            mave_rec = {
-                "score_set_urn": urn,
-                "experiment_urn": str(exp_obj.get("urn", "")) if isinstance(exp_obj, dict) else "",
-                "web_url": f"https://www.mavedb.org/score-sets/{urn}",
-                "private": bool(ss_stat.get("private", True)),
-                "processingState": str(ss_stat.get("processingState", "")),
-                "mappingState": str(ss_stat.get("mappingState", "")),
-            }
 
     tiles_cfg = cfg.effective_tiles()
     multi = len(tiles_cfg) > 1 or bool(cfg.sources)
@@ -290,8 +277,6 @@ def build_analysis_provenance(cfg: AnalysisConfig, layout: ProjectLayout) -> dic
     mave_status = "none"
     if mave_rec.get("score_set_urn"):
         mave_status = "draft" if mave_rec.get("private", True) else "published"
-    elif (layout.root / "mavedb" / "scores.csv").exists():
-        mave_status = "exported"
 
     warnings: list[str] = []
     if mane.get("status") == "MISMATCH":
@@ -306,7 +291,11 @@ def build_analysis_provenance(cfg: AnalysisConfig, layout: ProjectLayout) -> dic
     report_html_rel = f"report/{gene}_variant_effect_map_report.html"
     report_md_rel = f"report/{gene}_variant_effect_map_report.md"
     ann_scores_rel = "data/processed/variant_scores_annotated.tsv"
-    mave_scores_rel = "mavedb/scores.csv" if (layout.root / "mavedb" / "scores.csv").exists() else ""
+    mave_scores_rel = (
+        "mavedb/scores.csv"
+        if mave_rec.get("score_set_urn") and (layout.root / "mavedb" / "scores.csv").exists()
+        else ""
+    )
 
     now = _utc_now_iso()
     prov = {
@@ -516,7 +505,10 @@ def _stage_publish_bundle(layout: ProjectLayout, stage_dir: Path) -> list[str]:
             shutil.copy2(src, dst)
             copied.append(rel)
 
-    for sub_dir in ("figures", "report", "mavedb"):
+    sub_dirs = ["figures", "report"]
+    if (layout.root / "mavedb" / "upload_receipt.json").is_file():
+        sub_dirs.append("mavedb")
+    for sub_dir in sub_dirs:
         src_d = layout.root / sub_dir
         if src_d.is_dir():
             dst_d = stage_dir / sub_dir
