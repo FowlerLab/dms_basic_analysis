@@ -26,7 +26,7 @@ All cluster operations are strictly read-only; no files are modified on `gs`.
    - `score_clean`: arithmetic mean across kept replicates
    - `score_clean_sd`: sample standard deviation (`ddof=1`)
    - `score_clean_se`: `score_clean_sd / sqrt(n_reps)`
-   - `score_clean_ci95_lo` / `score_clean_ci95_hi`: two-sided 95% Student's *t* confidence interval (`df = n_reps - 1`)
+   - `score_clean_ci_low` / `score_clean_ci_high`: two-sided 95% Student's *t* confidence interval (`df = n_reps - 1`)
    - `mean_quant_barcodes_clean`: mean quantified barcodes per variant across kept replicates
 4. **Empirical synonymous classification:** Using the 2.5th (`lower_cutoff`) and 97.5th (`upper_cutoff`) percentiles of `score_clean` among synonymous variants, every variant is assigned `classification_clean` ∈ `{low, wt-like, high}`. All audit counts and thresholds are saved to `data/processed/filter_audit.json`.
 

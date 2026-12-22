@@ -115,8 +115,44 @@ def normalize_variant_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-_SHORT_VAR_RE = re.compile(r"^([A-Za-z*]+)(\d+)(.*)$")
-_HGVSP_SINGLE_RE = re.compile(r"^(p\.\(?[A-Z][a-z]{2})(\d+)(.+)$")
+_SHORT_ALLELE_RE = re.compile(r"^([A-Z])(\d+)(?:_([A-Z])(\d+))?(.*)$")
+_HGVSP_RES_POS_RE = re.compile(r"(?<!fs)(?<!fs\*)([A-Z][a-z]{2})(\d+)")
+
+
+def _shift_short_variant(v_str: str, offset: int, min_pos: int) -> str:
+    """Shift all residue coordinates >= min_pos in a short variant or pipe-joined multi-mutant."""
+    parts = [p.strip() for p in v_str.split("|")]
+    out_parts: list[str] = []
+    for part in parts:
+        m = _SHORT_ALLELE_RE.match(part)
+        if not m:
+            out_parts.append(part)
+            continue
+        aa1, p1_s, aa2, p2_s, tail = m.groups()
+        p1 = int(p1_s)
+        p1_new = p1 + offset if p1 >= min_pos else p1
+        if aa2 is not None and p2_s is not None:
+            p2 = int(p2_s)
+            p2_new = p2 + offset if p2 >= min_pos else p2
+            out_parts.append(f"{aa1}{p1_new}_{aa2}{p2_new}{tail}")
+        else:
+            out_parts.append(f"{aa1}{p1_new}{tail}")
+    return "|".join(out_parts)
+
+
+def _shift_hgvsp(h_str: str, offset: int, min_pos: int) -> str:
+    """Shift all residue coordinates >= min_pos in single, range/delins, or multi-mutant HGVS.p."""
+    s = h_str.strip()
+    if not s.startswith("p.") or s == "p.=":
+        return h_str
+
+    def _repl(m: re.Match[str]) -> str:
+        aa3, pos_s = m.group(1), m.group(2)
+        pos = int(pos_s)
+        new_pos = pos + offset if pos >= min_pos else pos
+        return f"{aa3}{new_pos}"
+
+    return _HGVSP_RES_POS_RE.sub(_repl, s)
 
 
 def apply_position_offset(
@@ -127,40 +163,41 @@ def apply_position_offset(
 ) -> pd.DataFrame:
     """Remap construct residue positions/variants to canonical UniProt coordinates by +offset.
 
-    Rows with variant_category in {'WT', 'standard'} or numeric position < min_pos are left unshifted
-    (supporting internal deletion constructs such as B-domain-deleted Factor VIII). Original values
-    are preserved in `construct_position` and `construct_variant`.
+    Rows with variant_category in {'WT', 'standard'} are left unshifted; individual residue
+    coordinates < min_pos are preserved unshifted (supporting internal deletion constructs such
+    as B-domain-deleted Factor VIII, including multi-residue delins, range deletions, and
+    multi-mutants). Original values are preserved in `construct_position` and `construct_variant`.
     """
     if not offset:
         return df
+    offset_i = int(offset)
     out = normalize_variant_columns(df)
     out["construct_position"] = out["position"]
     out["construct_variant"] = out["variant"].astype(str)
 
     cats = out["variant_category"].astype(str)
+    non_ctrl_mask = ~cats.isin({"WT", "standard"})
     pos_num = pd.to_numeric(out["position"], errors="coerce")
-    shift_mask = (~cats.isin({"WT", "standard"})) & pos_num.notna() & (pos_num >= min_pos)
+    pos_shift_mask = non_ctrl_mask & pos_num.notna() & (pos_num >= min_pos)
 
     new_pos = pos_num.copy()
-    new_pos.loc[shift_mask] = pos_num.loc[shift_mask] + int(offset)
+    new_pos.loc[pos_shift_mask] = pos_num.loc[pos_shift_mask] + offset_i
     out["position"] = new_pos
 
     new_vars = out["variant"].astype(str).tolist()
     has_hgvsp = "hgvs_p" in out.columns
-    new_hgvsp = out["hgvs_p"].astype(str).tolist() if has_hgvsp else []
+    new_hgvsp = out["hgvs_p"].tolist() if has_hgvsp else []
 
-    for idx in np.where(shift_mask.to_numpy())[0]:
-        old_p = int(pos_num.iloc[idx])
-        shifted_p = old_p + int(offset)
+    for idx in np.where(non_ctrl_mask.to_numpy())[0]:
         v_str = new_vars[idx].strip()
-        m_v = _SHORT_VAR_RE.match(v_str)
-        if m_v and int(m_v.group(2)) == old_p:
-            new_vars[idx] = f"{m_v.group(1)}{shifted_p}{m_v.group(3)}"
+        if v_str and v_str.lower() != "nan":
+            new_vars[idx] = _shift_short_variant(v_str, offset_i, min_pos)
         if has_hgvsp:
-            h_str = new_hgvsp[idx].strip()
-            m_h = _HGVSP_SINGLE_RE.match(h_str)
-            if m_h and int(m_h.group(2)) == old_p:
-                new_hgvsp[idx] = f"{m_h.group(1)}{shifted_p}{m_h.group(3)}"
+            raw_h = new_hgvsp[idx]
+            if pd.notna(raw_h):
+                h_str = str(raw_h).strip()
+                if h_str and h_str.lower() != "nan":
+                    new_hgvsp[idx] = _shift_hgvsp(h_str, offset_i, min_pos)
 
     out["variant"] = new_vars
     if has_hgvsp:

@@ -78,6 +78,18 @@ def inspect_raw_scores(layout: ProjectLayout, score_prefix: str = "score") -> di
         except Exception:
             pass
 
+    qc_total_reads = qc.get("total_reads")
+    qc_mapped_frac = qc.get("mapped_read_fraction")
+    if qc_total_reads is None and isinstance(qc.get("samples"), list) and qc["samples"]:
+        tot_r = sum(int(s.get("total_reads") or 0) for s in qc["samples"])
+        map_r = sum(int(s.get("mapped_reads") or 0) for s in qc["samples"])
+        qc_total_reads = tot_r
+        if qc_mapped_frac is None and tot_r > 0:
+            qc_mapped_frac = round(map_r / tot_r, 4)
+    qc_lut_frac = qc.get("lut_recovery_fraction")
+    if qc_lut_frac is None and isinstance(qc.get("variant_recovery"), dict):
+        qc_lut_frac = qc["variant_recovery"].get("lut_overall_fraction")
+
     return {
         "scores_path": str(scores_path),
         "n_variants": int(len(df)),
@@ -89,9 +101,9 @@ def inspect_raw_scores(layout: ProjectLayout, score_prefix: str = "score") -> di
         "auto_flagged_outlier_replicates": auto_flagged,
         "experiment": prov.get("experiment", {}),
         "qc_summary_highlights": {
-            "total_reads": qc.get("total_reads"),
-            "mapped_read_fraction": qc.get("mapped_read_fraction"),
-            "lut_recovery_fraction": qc.get("lut_recovery_fraction"),
+            "total_reads": qc_total_reads,
+            "mapped_read_fraction": qc_mapped_frac,
+            "lut_recovery_fraction": qc_lut_frac,
         },
     }
 

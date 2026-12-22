@@ -520,6 +520,9 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
     assert to_mavehgvs_pro("Y38_G39delins*", variant_category="other") == "p.Tyr38_Gly39delinsTer"
     assert to_mavehgvs_pro("Q50*", variant_category="nonsense") == "p.Gln50Ter"
     assert to_mavehgvs_pro("E10fs", variant_category="frameshift") is None
+    # Inverted ranges (start > end) must be rejected cleanly
+    assert to_mavehgvs_pro("H1735_V1055delinsL", variant_category="3nt deletion") is None
+    assert to_mavehgvs_pro("H1735_V1055del", variant_category="3nt deletion") is None
 
     layout = ProjectLayout.from_root(tmp_path / "ETV6_TEST")
     layout.ensure_dirs()
@@ -538,6 +541,8 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
             "score_clean": [1.0, 2.48, 1.02, 0.90, 0.40],
             "score_clean_se": [0.0, 0.08, 0.03, 0.05, 0.10],
             "score_clean_sd": [0.0, 0.11, 0.04, 0.07, 0.14],
+            "score_clean_ci_low": [1.0, 2.10, 0.90, 0.70, 0.10],
+            "score_clean_ci_high": [1.0, 2.86, 1.14, 1.10, 0.70],
             "score_clean_n_reps": [2, 2, 2, 2, 2],
             "mean_quant_barcodes_clean": [50.0, 14.0, 12.0, 10.0, 8.0],
             "count_Flag_1": [1000, 500, 400, 300, 100],
@@ -547,6 +552,10 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
     clean_df.to_csv(layout.data_processed / "variant_scores_clean.tsv", sep="\t", index=False)
     (layout.data_processed / "filter_audit.json").write_text(
         json.dumps({"kept_replicates": [1, 2], "excluded_replicates": [3]}),
+        encoding="utf-8",
+    )
+    (layout.data_raw / "provenance.json").write_text(
+        json.dumps({"experiment": {"id": "20261218_dfowler_ETV6_abundance_basal"}}),
         encoding="utf-8",
     )
     # Deliberately put 'T' at pos 2 in canonical UniProt to verify construct reconciliation ('T2S')
@@ -559,9 +568,15 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
     assert bundle["n_variants_exported"] == 4  # frameshift skipped cleanly
     assert bundle["n_variants_skipped"] == 1
     assert bundle["construct_vs_canonical_diffs"] == ["T2S"]
-    # Standard columns (score/se/sd) must NOT appear in score_columns_metadata.json
+    # Standard columns (score/se/sd) must NOT appear in score_columns_metadata.json,
+    # while ci95_low/ci95_high MUST be exported from score_clean_ci_low/score_clean_ci_high.
     score_meta = json.loads(Path(bundle["score_columns_metadata"]).read_text(encoding="utf-8"))
     assert not ({"score", "se", "sd"} & set(score_meta.keys()))
+    assert {"ci95_low", "ci95_high"}.issubset(set(score_meta.keys()))
+    exported_scores = pd.read_csv(bundle["scores_csv"])
+    assert {"ci95_low", "ci95_high"}.issubset(set(exported_scores.columns))
+    payload = json.loads(Path(bundle["deposition_payload"]).read_text(encoding="utf-8"))
+    assert "20261218_dfowler_ETV6_abundance_basal" in payload["score_set"]["methodText"]
     assert Path(bundle["scores_csv"]).exists() and Path(bundle["counts_csv"]).exists()
 
     # Offline mocked requests.Session verifying exact headers, private draft creation, and zero /publish call
@@ -747,24 +762,56 @@ def test_mavedb_export_mock_upload_and_fetch_annotations(tmp_path: Path) -> None
 
 
 def test_apply_position_offset_with_min_pos() -> None:
-    """Verify construct-to-canonical +offset shifts post-deletion sites while preserving WT, standards, and pre-deletion sites."""
+    """Verify construct-to-canonical +offset shifts single, delins, range, and multi-mutant sites cleanly."""
     df = pd.DataFrame(
         [
             {"variant": "WT", "hgvs_p": "WT", "variant_category": "WT", "wt_aa": "", "mut_aa": "", "position": np.nan},
             {"variant": "D1469V_std", "hgvs_p": "", "variant_category": "standard", "wt_aa": "", "mut_aa": "", "position": np.nan},
             {"variant": "Q2fs", "hgvs_p": "p.Gln2fs", "variant_category": "frameshift", "wt_aa": "Q", "mut_aa": "fs", "position": 2},
+            {"variant": "Q1052fs*12", "hgvs_p": "p.Gln1052fsTer12", "variant_category": "frameshift", "wt_aa": "Q", "mut_aa": "fs", "position": 1052},
             {"variant": "S1052A", "hgvs_p": "p.Ser1052Ala", "variant_category": "missense", "wt_aa": "S", "mut_aa": "A", "position": 1052},
             {"variant": "P1053del", "hgvs_p": "p.Pro1053del", "variant_category": "3nt deletion", "wt_aa": "P", "mut_aa": "-", "position": 1053},
             {"variant": "H1054*", "hgvs_p": "p.His1054Ter", "variant_category": "nonsense", "wt_aa": "H", "mut_aa": "*", "position": 1054},
+            {"variant": "H1054_V1055delinsL", "hgvs_p": "p.His1054_Val1055delinsLeu", "variant_category": "3nt deletion", "wt_aa": "H", "mut_aa": "delinsL", "position": 1054},
+            {"variant": "F1068_K1069delins*", "hgvs_p": "p.Phe1068_Lys1069delinsTer", "variant_category": "other", "wt_aa": "F", "mut_aa": "delins*", "position": 1068},
+            {"variant": "L1056H|G1079C", "hgvs_p": "p.[Leu1056His;Gly1079Cys]", "variant_category": "other", "wt_aa": "", "mut_aa": "", "position": 1056},
+            {"variant": "A10V|G1079C", "hgvs_p": "p.[Ala10Val;Gly1079Cys]", "variant_category": "other", "wt_aa": "", "mut_aa": "", "position": 10},
         ]
     )
     shifted = apply_position_offset(df, 681, min_pos=986)
-    assert list(shifted["variant"]) == ["WT", "D1469V_std", "Q2fs", "S1733A", "P1734del", "H1735*"]
-    assert list(shifted["hgvs_p"]) == ["WT", "", "p.Gln2fs", "p.Ser1733Ala", "p.Pro1734del", "p.His1735Ter"]
-    assert int(shifted.loc[3, "position"]) == 1733
-    assert int(shifted.loc[3, "construct_position"]) == 1052
-    assert shifted.loc[3, "construct_variant"] == "S1052A"
+    assert list(shifted["variant"]) == [
+        "WT",
+        "D1469V_std",
+        "Q2fs",
+        "Q1733fs*12",
+        "S1733A",
+        "P1734del",
+        "H1735*",
+        "H1735_V1736delinsL",
+        "F1749_K1750delins*",
+        "L1737H|G1760C",
+        "A10V|G1760C",
+    ]
+    assert list(shifted["hgvs_p"]) == [
+        "WT",
+        "",
+        "p.Gln2fs",
+        "p.Gln1733fsTer12",
+        "p.Ser1733Ala",
+        "p.Pro1734del",
+        "p.His1735Ter",
+        "p.His1735_Val1736delinsLeu",
+        "p.Phe1749_Lys1750delinsTer",
+        "p.[Leu1737His;Gly1760Cys]",
+        "p.[Ala10Val;Gly1760Cys]",
+    ]
+    assert int(shifted.loc[4, "position"]) == 1733
+    assert int(shifted.loc[4, "construct_position"]) == 1052
+    assert shifted.loc[4, "construct_variant"] == "S1052A"
     assert int(shifted.loc[2, "position"]) == 2
+    assert int(shifted.loc[10, "position"]) == 10
+    assert to_mavehgvs_pro(shifted.loc[7, "variant"], variant_category="3nt deletion") == "p.His1735_Val1736delinsLeu"
+    assert to_mavehgvs_pro(shifted.loc[8, "variant"], variant_category="other") == "p.Phe1749_Lys1750delinsTer"
 
 
 def test_tiled_region_plotting(tmp_path: Path) -> None:

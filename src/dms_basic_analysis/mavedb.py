@@ -89,8 +89,9 @@ def to_mavehgvs_pro(
     if m_rdel:
         w1, p1, w2, p2 = m_rdel.groups()
         w1_3, w2_3 = AA1_TO_3.get(w1), AA1_TO_3.get(w2)
-        if w1_3 and w2_3:
+        if w1_3 and w2_3 and int(p1) <= int(p2):
             return f"p.{w1_3}{p1}_{w2_3}{p2}del"
+        return None
 
     m_di = _DELINS_RE.match(v)
     if m_di:
@@ -101,8 +102,9 @@ def to_mavehgvs_pro(
             ins3 = "".join(ins_parts)
             if w2 and p2:
                 w2_3 = AA1_TO_3.get(w2)
-                if w2_3:
+                if w2_3 and int(p1) <= int(p2):
                     return f"p.{w1_3}{p1}_{w2_3}{p2}delins{ins3}"
+                return None
             else:
                 return f"p.{w1_3}{p1}delins{ins3}"
 
@@ -183,8 +185,8 @@ def export_mavedb_bundle(
     optional_score_cols = [
         ("score_clean_se", "se", "Standard error of the mean across kept replicates"),
         ("score_clean_sd", "sd", "Sample standard deviation across kept replicates (ddof=1)"),
-        ("score_clean_ci95_lo", "ci95_low", "Lower bound of 95% Student's t confidence interval"),
-        ("score_clean_ci95_hi", "ci95_high", "Upper bound of 95% Student's t confidence interval"),
+        ("score_clean_ci_low", "ci95_low", "Lower bound of 95% Student's t confidence interval"),
+        ("score_clean_ci_high", "ci95_high", "Upper bound of 95% Student's t confidence interval"),
         ("score_clean_n_reps", "n_reps", "Number of kept biological replicates quantifying this variant"),
         ("mean_quant_barcodes_clean", "mean_barcodes", "Mean quantified barcodes per kept replicate"),
     ]
@@ -263,8 +265,9 @@ def export_mavedb_bundle(
         f"Clean scores represent arithmetic means normalized to WT = {cfg.assay.wt_expected:.1f}; "
         f"synonymous 2.5–97.5% range: {(audit.get('synonymous_thresholds') or {}).get('lower_cutoff')}–{(audit.get('synonymous_thresholds') or {}).get('upper_cutoff')}.",
     ]
-    if prov.get("experiment_id"):
-        method_parts.append(f"Upstream seqtoscore experiment ID: {prov['experiment_id']}.")
+    upstream_exp_id = (prov.get("experiment") or {}).get("id") or prov.get("experiment_id")
+    if upstream_exp_id:
+        method_parts.append(f"Upstream seqtoscore experiment ID: {upstream_exp_id}.")
     method_txt = " ".join(method_parts)
 
     ext_ids: list[dict[str, Any]] = []

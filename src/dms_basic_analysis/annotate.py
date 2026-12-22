@@ -329,14 +329,16 @@ def fetch_uniprot_and_domains(
     if ip_cache.exists():
         ip_raw = json.loads(ip_cache.read_text(encoding="utf-8"))
     else:
+        ip_raw = {"results": []}
         try:
             ip_raw = _get_json(
                 f"https://www.ebi.ac.uk/interpro/api/entry/pfam/protein/uniprot/{acc}",
                 params={"format": "json"},
             )
+            ip_cache.write_text(json.dumps(ip_raw, indent=2), encoding="utf-8")
         except Exception:
+            # Never permanently cache empty error payloads from transient network failures
             ip_raw = {"results": []}
-        ip_cache.write_text(json.dumps(ip_raw, indent=2), encoding="utf-8")
 
     for entry in ip_raw.get("results", []):
         meta = entry.get("metadata") or {}
