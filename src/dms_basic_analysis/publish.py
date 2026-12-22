@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -703,24 +704,28 @@ def publish_assembled_dataset(
 
         # Query remote track history before rsync so version/supersedes/canonical checks are enforced remotely too
         if not is_test_run:
-            py_scan = (
-                "import json, pathlib, sys; "
-                f"gd = pathlib.Path({remote_root!r}) / {gene!r}; "
-                "out = []; "
-                "for p in sorted(gd.glob('*/analysis_provenance.json')) if gd.is_dir() else []: "
-                "  if p.parent.is_symlink(): continue\n"
-                "  d = json.loads(p.read_text()).get('dataset') or {}; "
-                f"  if d.get('track') == {dataset_track!r} and d.get('id') != {dataset_id!r}: "
-                "    out.append({'path': str(p), 'id': d.get('id', p.parent.name), 'version': int(d.get('version') or 1), 'status': d.get('status', 'active')})\n"
-                "print(json.dumps(out))"
+            py_scan = "\n".join(
+                [
+                    "import json, pathlib",
+                    f"gd = pathlib.Path({remote_root!r}) / {gene!r}",
+                    "out = []",
+                    "for p in (sorted(gd.glob('*/analysis_provenance.json')) if gd.is_dir() else []):",
+                    "    if p.parent.is_symlink(): continue",
+                    "    d = json.loads(p.read_text(encoding='utf-8')).get('dataset') or {}",
+                    f"    if d.get('track') == {dataset_track!r} and d.get('id') != {dataset_id!r}:",
+                    "        out.append({'path': str(p), 'id': d.get('id', p.parent.name), 'version': int(d.get('version') or 1), 'status': d.get('status', 'active')})",
+                    "print(json.dumps(out))",
+                ]
             )
             scan_p = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", host, f"python3 -c {json.dumps(py_scan)}"],
+                ["ssh", "-o", "BatchMode=yes", host, f"python3 -c {shlex.quote(py_scan)}"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            remote_priors = json.loads(scan_p.stdout) if (scan_p.returncode == 0 and scan_p.stdout.strip()) else []
+            if scan_p.returncode != 0:
+                raise RuntimeError(f"Remote track history scan failed: {scan_p.stderr.strip()}")
+            remote_priors = json.loads(scan_p.stdout) if scan_p.stdout.strip() else []
             rem_active = [r for r in remote_priors if str(r.get("status", "")).lower() in {"active", "canonical"}]
             rem_canon = [r["id"] for r in rem_active if str(r.get("status", "")).lower() == "canonical"]
             if rem_canon and not replace_canonical:
@@ -767,22 +772,50 @@ def publish_assembled_dataset(
         if not is_test_run:
             # Flip prior remote active snapshots to superseded + atomically update latest_<track_slug> symlink
             prior_paths = [r["path"] for r in rem_active]
-            py_fin = (
-                "import json, os, pathlib, secrets; "
-                f"for sp in {prior_paths!r}: "
-                "  p = pathlib.Path(sp); d = json.loads(p.read_text()); "
-                f"  d.setdefault('dataset', {{}})['status'] = 'superseded'; d['dataset']['superseded_by'] = {dataset_id!r}; "
-                "  t = p.parent / f'.prov.tmp.{os.getpid()}.{secrets.token_hex(3)}'; t.write_text(json.dumps(d, indent=2)); os.chmod(t, 0o664); os.replace(t, p)\n"
-                f"ln = pathlib.Path({remote_root!r}) / {gene!r} / {latest_name!r}; "
-                "tl = ln.parent / f'.latest.tmp.{os.getpid()}.{secrets.token_hex(3)}'; "
-                f"os.symlink({dataset_id!r}, tl); os.replace(tl, ln)"
+            py_fin = "\n".join(
+                [
+                    "import json, os, pathlib, secrets",
+                    f"for sp in {prior_paths!r}:",
+                    "    p = pathlib.Path(sp)",
+                    "    d = json.loads(p.read_text(encoding='utf-8'))",
+                    f"    d.setdefault('dataset', {{}})['status'] = 'superseded'",
+                    f"    d['dataset']['superseded_by'] = {dataset_id!r}",
+                    "    t = p.parent / f'.prov.tmp.{os.getpid()}.{secrets.token_hex(3)}'",
+                    "    t.write_text(json.dumps(d, indent=2), encoding='utf-8')",
+                    "    os.chmod(t, 0o664)",
+                    "    os.replace(t, p)",
+                    f"ln = pathlib.Path({remote_root!r}) / {gene!r} / {latest_name!r}",
+                    "tl = ln.parent / f'.latest.tmp.{os.getpid()}.{secrets.token_hex(3)}'",
+                    f"os.symlink({dataset_id!r}, tl)",
+                    "os.replace(tl, ln)",
+                ]
             )
-            subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", host, f"python3 -c {json.dumps(py_fin)}"],
+            fin_p = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", host, f"python3 -c {shlex.quote(py_fin)}"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
+            if fin_p.returncode != 0:
+                raise RuntimeError(f"Remote post-publish finalize failed: {fin_p.stderr.strip()}")
+
+        # Opportunistically rebuild remote assembled_datasets.tsv if dms_basic_analysis is synced on cluster
+        py_cat = "\n".join(
+            [
+                "import pathlib, sys",
+                "src = pathlib.Path.home() / 'antigravity' / 'dms_basic_analysis' / 'src'",
+                "if src.is_dir():",
+                "    sys.path.insert(0, str(src))",
+                "    from dms_basic_analysis.publish import build_assembled_catalog",
+                f"    build_assembled_catalog(pathlib.Path({remote_root!r}))",
+            ]
+        )
+        subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", host, f"python3 -c {shlex.quote(py_cat)}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
         plan["published"] = True
         plan["remote_path"] = remote_ds
