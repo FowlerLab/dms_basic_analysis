@@ -16,13 +16,12 @@ import socket
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
-
-import yaml
+from typing import TYPE_CHECKING, Any
 
 from dms_basic_analysis import __version__
-from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
-from dms_basic_analysis.fetch import tile_raw_dir
+
+if TYPE_CHECKING:
+    from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
 
 PROVENANCE_FILENAME = "analysis_provenance.json"
 VALID_PUBLISH_STATUSES = ("active", "canonical", "superseded", "test")
@@ -188,10 +187,25 @@ def _load_json_safe(path: Path) -> dict[str, Any]:
 
 def build_analysis_provenance(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, Any]:
     """Assemble machine-readable analysis_provenance.json linking upstream seqtoscore tiles, QC, & MaveDB."""
+    from dms_basic_analysis.fetch import tile_raw_dir
+
     audit = _load_json_safe(layout.data_processed / "filter_audit.json")
     ann = _load_json_safe(layout.data_processed / "annotation_summary.json")
     cl = _load_json_safe(layout.data_processed / "position_clusters_summary.json")
     mave_rec = _load_json_safe(layout.root / "mavedb" / "upload_receipt.json")
+    if not mave_rec.get("score_set_urn"):
+        ss_stat = _load_json_safe(layout.root / "mavedb" / "annotations" / "score_set_status.json")
+        if ss_stat.get("urn"):
+            urn = str(ss_stat["urn"])
+            exp_obj = ss_stat.get("experiment") or {}
+            mave_rec = {
+                "score_set_urn": urn,
+                "experiment_urn": str(exp_obj.get("urn", "")) if isinstance(exp_obj, dict) else "",
+                "web_url": f"https://www.mavedb.org/score-sets/{urn}",
+                "private": bool(ss_stat.get("private", True)),
+                "processingState": str(ss_stat.get("processingState", "")),
+                "mappingState": str(ss_stat.get("mappingState", "")),
+            }
 
     tiles_cfg = cfg.effective_tiles()
     multi = len(tiles_cfg) > 1 or bool(cfg.sources)
@@ -384,6 +398,10 @@ def sync_qc_to_seqtoscore(
     exact copy-pasteable commands unless run directly on the cluster).
     """
     audit = _load_json_safe(layout.data_processed / "filter_audit.json")
+    import yaml
+
+    from dms_basic_analysis.fetch import tile_raw_dir
+
     tile_audit_map = {str(t.get("tile_id")): t for t in (audit.get("tiles") or []) if isinstance(t, dict)}
     tiles = cfg.effective_tiles()
     multi = len(tiles) > 1 or bool(cfg.sources)
