@@ -449,7 +449,7 @@ def sync_qc_to_seqtoscore(
             "status": "pending_patch",
             "patch": patch,
             "rescore_command": (
-                f"{seqtoscore_bin} score {ws_str}/manifest.csv -c {ws_str}/config.yaml -o {ws_str}"
+                f"{seqtoscore_bin} score {ws_str}/manifest.csv --config {ws_str}/config.yaml --workspace {ws_str}"
                 if ws_str
                 else ""
             ),
