@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from dms_basic_analysis.config import FilterConfig
+from dms_basic_analysis.config import AnalysisConfig, FilterConfig, TileSourceConfig
 
 _REP_COL_RE = re.compile(r"^(?P<prefix>[a-zA-Z0-9_]+)_(?P<rep>\d+)$")
 _MISSENSE_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY])$")
@@ -42,6 +42,8 @@ class FilterAudit:
     class_counts_before: dict[str, int]
     class_counts_after: dict[str, int]
     dropped_reasons: dict[str, int]
+    tiles: list[dict[str, Any]] = field(default_factory=list)
+    tile_overlaps: list[dict[str, Any]] = field(default_factory=list)
 
 
 def detect_replicate_columns(df: pd.DataFrame, prefix: str = "score") -> list[int]:
@@ -553,6 +555,305 @@ def _classify_in_place(df: pd.DataFrame, cfg: FilterConfig) -> dict[str, float] 
 
 def save_filter_audit(audit: FilterAudit, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    from dataclasses import asdict
-
     path.write_text(json.dumps(asdict(audit), indent=2), encoding="utf-8")
+
+
+def _scale_tile_scores(
+    df: pd.DataFrame,
+    mode: str,
+    wt_expected: float,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Optionally align a tile's score_clean scale across multi-tile assemblies."""
+    mode_l = (mode or "none").strip().lower()
+    if mode_l == "none":
+        return df, {"mode": "none", "scale": 1.0, "shift": 0.0}
+
+    out = df.copy()
+    syn = pd.to_numeric(
+        out.loc[out["variant_category"] == "synonymous", "score_clean"], errors="coerce"
+    ).dropna()
+    non = pd.to_numeric(
+        out.loc[out["variant_category"] == "nonsense", "score_clean"], errors="coerce"
+    ).dropna()
+    syn_med = float(np.median(syn)) if len(syn) >= 5 else None
+    non_med = float(np.median(non)) if len(non) >= 5 else None
+
+    if mode_l == "synonymous_median" and syn_med is not None and syn_med > 0:
+        factor = float(wt_expected) / syn_med
+        for col in ("score_clean", "score_clean_sd", "score_clean_se", "score_clean_ci_low", "score_clean_ci_high"):
+            if col in out.columns:
+                out[col] = pd.to_numeric(out[col], errors="coerce") * factor
+        return out, {"mode": mode_l, "scale": round(factor, 5), "shift": 0.0, "syn_median_pre": round(syn_med, 4)}
+
+    if mode_l == "wt_nonsense" and syn_med is not None and non_med is not None and abs(syn_med - non_med) > 1e-6:
+        denom = syn_med - non_med
+        scale = float(wt_expected) / denom
+        for col in ("score_clean", "score_clean_ci_low", "score_clean_ci_high"):
+            if col in out.columns:
+                out[col] = (pd.to_numeric(out[col], errors="coerce") - non_med) * scale
+        for col in ("score_clean_sd", "score_clean_se"):
+            if col in out.columns:
+                out[col] = pd.to_numeric(out[col], errors="coerce") * abs(scale)
+        return out, {
+            "mode": mode_l,
+            "scale": round(scale, 5),
+            "shift": round(-non_med * scale, 5),
+            "syn_median_pre": round(syn_med, 4),
+            "non_median_pre": round(non_med, 4),
+        }
+
+    return out, {"mode": mode_l, "scale": 1.0, "shift": 0.0, "note": "insufficient_controls_unscaled"}
+
+
+def assemble_tiles(
+    tile_inputs: list[tuple[TileSourceConfig, pd.DataFrame]],
+    cfg: AnalysisConfig,
+) -> tuple[pd.DataFrame, FilterAudit]:
+    """Filter, offset-remap, scale-check, and assemble 1 or more tiles into a unified score table.
+
+    Computes per-tile QC summaries and pairwise tile-overlap correlations, deduplicates
+    overlapping junction variants according to `cfg.assembly.overlap_policy`, and computes
+    unified synonymous classification cutoffs across the assembled map.
+    """
+    if not tile_inputs:
+        raise ValueError("assemble_tiles requires at least one tile input.")
+
+    score_prefix = cfg.assay.score_column_prefix
+    overlap_policy = (cfg.assembly.overlap_policy or "higher_barcodes").strip().lower()
+    scale_mode = (cfg.assembly.tile_scale_mode or "none").strip().lower()
+
+    cleaned_tiles: list[tuple[TileSourceConfig, pd.DataFrame, FilterAudit]] = []
+    tile_summaries: list[dict[str, Any]] = []
+    n_input_total = 0
+    class_before_tot: dict[str, int] = {}
+
+    for tile_cfg, raw_df in tile_inputs:
+        eff_offset = (
+            tile_cfg.position_offset
+            if tile_cfg.position_offset is not None
+            else cfg.protein.position_offset
+        )
+        eff_min_pos = (
+            tile_cfg.position_offset_min_pos
+            if tile_cfg.position_offset_min_pos is not None
+            else cfg.protein.position_offset_min_pos
+        )
+        df_work = raw_df.copy()
+        if eff_offset:
+            df_work = apply_position_offset(df_work, eff_offset, min_pos=eff_min_pos)
+
+        tile_excl = sorted(set(cfg.filtering.exclude_replicates) | set(tile_cfg.exclude_replicates))
+        tile_fcfg = FilterConfig(
+            auto_detect_outlier_reps=cfg.filtering.auto_detect_outlier_reps,
+            exclude_replicates=tile_excl,
+            outlier_rep_r_threshold=cfg.filtering.outlier_rep_r_threshold,
+            outlier_rep_r_margin=cfg.filtering.outlier_rep_r_margin,
+            min_reps=cfg.filtering.min_reps,
+            min_mean_barcodes=cfg.filtering.min_mean_barcodes,
+            reclassify_against_synonymous=cfg.filtering.reclassify_against_synonymous,
+            synonymous_lower_pct=cfg.filtering.synonymous_lower_pct,
+            synonymous_upper_pct=cfg.filtering.synonymous_upper_pct,
+            rescued_from_excluded=cfg.filtering.rescued_from_excluded,
+        )
+        t_clean, t_audit = filter_and_reaggregate(df_work, tile_fcfg, score_prefix=score_prefix)
+
+        if len(tile_cfg.tile_range) == 2:
+            r_lo, r_hi = int(tile_cfg.tile_range[0]), int(tile_cfg.tile_range[1])
+            pos_s = pd.to_numeric(t_clean["position"], errors="coerce")
+            is_ctrl = t_clean["variant_category"].isin({"WT", "standard"})
+            t_clean = t_clean[is_ctrl | ((pos_s >= r_lo) & (pos_s <= r_hi))].copy()
+
+        t_clean, scale_info = _scale_tile_scores(t_clean, scale_mode, cfg.assay.wt_expected)
+        t_clean["tile_id"] = tile_cfg.tile_id
+        t_clean["tile_ids"] = tile_cfg.tile_id
+
+        n_input_total += t_audit.n_input_variants
+        for k, v in t_audit.class_counts_before.items():
+            class_before_tot[k] = class_before_tot.get(k, 0) + int(v)
+
+        mis_pos = pd.to_numeric(
+            t_clean.loc[t_clean["variant_category"] == "missense", "position"], errors="coerce"
+        ).dropna()
+        syn_vals = pd.to_numeric(
+            t_clean.loc[t_clean["variant_category"] == "synonymous", "score_clean"], errors="coerce"
+        ).dropna()
+        non_vals = pd.to_numeric(
+            t_clean.loc[t_clean["variant_category"] == "nonsense", "score_clean"], errors="coerce"
+        ).dropna()
+
+        tile_summaries.append(
+            {
+                "tile_id": tile_cfg.tile_id,
+                "cluster_experiment_dir": tile_cfg.cluster_experiment_dir,
+                "cell_name": tile_cfg.cell_name,
+                "position_offset": int(eff_offset),
+                "position_offset_min_pos": int(eff_min_pos),
+                "n_input_variants": t_audit.n_input_variants,
+                "n_output_variants": int(len(t_clean)),
+                "n_missense": int((t_clean["variant_category"] == "missense").sum()),
+                "pos_min": int(mis_pos.min()) if len(mis_pos) else None,
+                "pos_max": int(mis_pos.max()) if len(mis_pos) else None,
+                "n_positions": int(mis_pos.nunique()) if len(mis_pos) else 0,
+                "available_replicates": t_audit.available_replicates,
+                "kept_replicates": t_audit.kept_replicates,
+                "excluded_replicates": t_audit.excluded_replicates,
+                "kept_pairwise_pearson_mean": (
+                    round(t_audit.kept_pairwise_pearson_mean, 4)
+                    if t_audit.kept_pairwise_pearson_mean is not None
+                    else None
+                ),
+                "kept_pairwise_spearman_mean": (
+                    round(t_audit.kept_pairwise_spearman_mean, 4)
+                    if t_audit.kept_pairwise_spearman_mean is not None
+                    else None
+                ),
+                "synonymous_median": round(float(np.median(syn_vals)), 4) if len(syn_vals) else None,
+                "nonsense_median": round(float(np.median(non_vals)), 4) if len(non_vals) else None,
+                "scale_alignment": scale_info,
+            }
+        )
+        cleaned_tiles.append((tile_cfg, t_clean, t_audit))
+
+    # Single tile fast-path: preserve exact single-tile audit + attach tile summary
+    if len(cleaned_tiles) == 1:
+        _, single_df, single_audit = cleaned_tiles[0]
+        single_audit.tiles = tile_summaries
+        return single_df, single_audit
+
+    # Pairwise overlap QC across all tile pairs (on single-AA / in-frame classes so off-tile frameshifts don't pollute)
+    ov_cats = {"missense", "synonymous", "nonsense", "3nt deletion"}
+    tile_overlaps: list[dict[str, Any]] = []
+    for i in range(len(cleaned_tiles)):
+        t_a, df_a, _ = cleaned_tiles[i]
+        sub_a = df_a[df_a["variant_category"].isin(ov_cats)][
+            ["variant", "position", "variant_category", "score_clean"]
+        ].dropna(subset=["variant", "score_clean"])
+        for j in range(i + 1, len(cleaned_tiles)):
+            t_b, df_b, _ = cleaned_tiles[j]
+            sub_b = df_b[df_b["variant_category"].isin(ov_cats)][
+                ["variant", "position", "variant_category", "score_clean"]
+            ].dropna(subset=["variant", "score_clean"])
+            merged = sub_a.merge(sub_b, on="variant", suffixes=("_a", "_b"))
+            if len(merged) == 0:
+                continue
+            ov_pos = sorted(
+                {
+                    int(p)
+                    for p in pd.to_numeric(merged["position_a"], errors="coerce").dropna().tolist()
+                }
+            )
+            a_v = pd.to_numeric(merged["score_clean_a"], errors="coerce").to_numpy(dtype=float)
+            b_v = pd.to_numeric(merged["score_clean_b"], errors="coerce").to_numpy(dtype=float)
+            fin = np.isfinite(a_v) & np.isfinite(b_v)
+            r_val = float(stats.pearsonr(a_v[fin], b_v[fin])[0]) if fin.sum() >= 5 else None
+            rho_val = float(stats.spearmanr(a_v[fin], b_v[fin])[0]) if fin.sum() >= 5 else None
+            med_diff = float(np.median(b_v[fin] - a_v[fin])) if fin.sum() >= 1 else None
+            tile_overlaps.append(
+                {
+                    "tile_a": t_a.tile_id,
+                    "tile_b": t_b.tile_id,
+                    "n_overlap_positions": len(ov_pos),
+                    "overlap_positions": ov_pos,
+                    "n_overlap_variants": int(fin.sum()),
+                    "overlap_pearson_r": round(r_val, 4) if (r_val is not None and np.isfinite(r_val)) else None,
+                    "overlap_spearman_rho": round(rho_val, 4) if (rho_val is not None and np.isfinite(rho_val)) else None,
+                    "overlap_median_diff_b_minus_a": round(med_diff, 4) if med_diff is not None else None,
+                }
+            )
+
+    # Concatenate and resolve overlapping variant rows
+    combined = pd.concat([df for _, df, _ in cleaned_tiles], ignore_index=True)
+    combined["_tile_order"] = combined["tile_id"].map(
+        {tc.tile_id: idx for idx, (tc, _, _) in enumerate(cleaned_tiles)}
+    )
+    combined["_bc_rank"] = pd.to_numeric(
+        combined.get("mean_quant_barcodes_clean", 0.0), errors="coerce"
+    ).fillna(0.0)
+    combined["_nrep_rank"] = pd.to_numeric(
+        combined.get("score_clean_n_reps", 0.0), errors="coerce"
+    ).fillna(0.0)
+
+    resolved_rows: list[pd.Series] = []
+    n_overlap_deduped = 0
+    for var_key, grp in combined.groupby("variant", sort=False):
+        if len(grp) == 1:
+            resolved_rows.append(grp.iloc[0])
+            continue
+        n_overlap_deduped += len(grp) - 1
+        tile_names = ";".join(dict.fromkeys(str(x) for x in grp["tile_id"].tolist()))
+        is_wt_or_std = str(grp.iloc[0].get("variant_category", "")) in {"WT", "standard"}
+
+        if is_wt_or_std or overlap_policy == "first":
+            best = grp.sort_values("_tile_order", ascending=True).iloc[0].copy()
+            best["tile_ids"] = tile_names
+            resolved_rows.append(best)
+        elif overlap_policy == "inverse_variance":
+            best = grp.sort_values(["_bc_rank", "_nrep_rank", "_tile_order"], ascending=[False, False, True]).iloc[0].copy()
+            sc = pd.to_numeric(grp["score_clean"], errors="coerce").to_numpy(dtype=float)
+            se = pd.to_numeric(grp.get("score_clean_se", np.nan), errors="coerce").to_numpy(dtype=float)
+            valid_iv = np.isfinite(sc) & np.isfinite(se) & (se > 0)
+            if valid_iv.sum() >= 2:
+                w = 1.0 / (se[valid_iv] ** 2)
+                w_mean = float(np.sum(w * sc[valid_iv]) / np.sum(w))
+                w_se = float(np.sqrt(1.0 / np.sum(w)))
+                best["score_clean"] = w_mean
+                best["score_clean_se"] = w_se
+                best["score_clean_ci_low"] = w_mean - 1.96 * w_se
+                best["score_clean_ci_high"] = w_mean + 1.96 * w_se
+            elif np.isfinite(sc).any():
+                best["score_clean"] = float(np.nanmean(sc))
+            if "mean_quant_barcodes_clean" in grp.columns:
+                best["mean_quant_barcodes_clean"] = float(
+                    pd.to_numeric(grp["mean_quant_barcodes_clean"], errors="coerce").fillna(0).sum()
+                )
+            best["tile_ids"] = tile_names
+            resolved_rows.append(best)
+        else:  # "higher_barcodes" (default): preserves exact seqtoscore score from highest-support tile
+            best = grp.sort_values(["_bc_rank", "_nrep_rank", "_tile_order"], ascending=[False, False, True]).iloc[0].copy()
+            best["tile_ids"] = tile_names
+            resolved_rows.append(best)
+
+    assembled = pd.DataFrame(resolved_rows).drop(
+        columns=["_tile_order", "_bc_rank", "_nrep_rank"], errors="ignore"
+    )
+    assembled = assembled.sort_values(["position", "variant"], na_position="last").reset_index(drop=True)
+
+    # Unified synonymous thresholds & classification across the full assembled protein
+    syn_thresh = _classify_in_place(assembled, cfg.filtering)
+
+    kept_p = [t["kept_pairwise_pearson_mean"] for t in tile_summaries if t["kept_pairwise_pearson_mean"] is not None]
+    kept_s = [t["kept_pairwise_spearman_mean"] for t in tile_summaries if t["kept_pairwise_spearman_mean"] is not None]
+    all_avail_reps = sorted({r for _, _, a in cleaned_tiles for r in a.available_replicates})
+    all_kept_reps = sorted({r for _, _, a in cleaned_tiles for r in a.kept_replicates})
+    all_excl_reps = sorted({r for _, _, a in cleaned_tiles for r in a.excluded_replicates})
+    first_audit = cleaned_tiles[0][2]
+
+    audit = FilterAudit(
+        n_input_variants=n_input_total,
+        n_output_variants=int(len(assembled)),
+        score_prefix=score_prefix,
+        available_replicates=all_avail_reps,
+        pairwise_pearson=first_audit.pairwise_pearson,
+        pairwise_spearman=first_audit.pairwise_spearman,
+        replicate_median_barcodes=first_audit.replicate_median_barcodes,
+        replicate_summary=first_audit.replicate_summary,
+        auto_flagged_replicates=[
+            {**f, "tile_id": tc.tile_id}
+            for tc, _, a in cleaned_tiles
+            for f in a.auto_flagged_replicates
+        ],
+        excluded_replicates=all_excl_reps,
+        kept_replicates=all_kept_reps,
+        kept_pairwise_pearson_mean=round(float(np.mean(kept_p)), 4) if kept_p else None,
+        kept_pairwise_spearman_mean=round(float(np.mean(kept_s)), 4) if kept_s else None,
+        synonymous_thresholds=syn_thresh,
+        class_counts_before=class_before_tot,
+        class_counts_after={
+            str(k): int(v)
+            for k, v in assembled["variant_category"].value_counts(dropna=False).items()
+        },
+        dropped_reasons={"overlap_deduplicated": int(n_overlap_deduped)} if n_overlap_deduped else {},
+        tiles=tile_summaries,
+        tile_overlaps=tile_overlaps,
+    )
+    return assembled, audit

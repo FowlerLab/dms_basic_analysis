@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from dms_basic_analysis.config import ProjectLayout
+from dms_basic_analysis.config import AnalysisConfig, ProjectLayout, TileSourceConfig
 
 
 @dataclass
@@ -65,9 +65,12 @@ def fetch_from_cluster(
     experiment_dir: str,
     cell_name: str = "",
     include_barcode_scores: bool = False,
+    dest_dir: Path | None = None,
 ) -> FetchResult:
     """Pull variant_scores.tsv, excluded_variants.tsv, provenance, config, and QC summary from cluster."""
     layout.ensure_dirs()
+    out_raw = Path(dest_dir) if dest_dir is not None else layout.data_raw
+    out_raw.mkdir(parents=True, exist_ok=True)
     exp_dir = experiment_dir.rstrip("/")
 
     cells = _discover_remote_cells(host, exp_dir)
@@ -87,26 +90,26 @@ def fetch_from_cluster(
         )
 
     remote_cell = f"{host}:{exp_dir}/scores/{chosen_cell}"
-    scores_dst = layout.data_raw / "variant_scores.tsv"
+    scores_dst = out_raw / "variant_scores.tsv"
     if not _rsync_optional(f"{remote_cell}/variant_scores.tsv", scores_dst):
         raise RuntimeError(f"Failed to pull {remote_cell}/variant_scores.tsv")
 
-    excluded_dst = layout.data_raw / "excluded_variants.tsv"
+    excluded_dst = out_raw / "excluded_variants.tsv"
     has_excl = _rsync_optional(f"{remote_cell}/excluded_variants.tsv", excluded_dst)
 
-    prov_dst = layout.data_raw / "provenance.json"
+    prov_dst = out_raw / "provenance.json"
     has_prov = _rsync_optional(f"{host}:{exp_dir}/provenance.json", prov_dst)
 
-    cfg_dst = layout.data_raw / "seqtoscore_config.yaml"
+    cfg_dst = out_raw / "seqtoscore_config.yaml"
     has_cfg = _rsync_optional(f"{host}:{exp_dir}/config.yaml", cfg_dst)
 
-    qc_dst = layout.data_raw / "qc_summary.json"
+    qc_dst = out_raw / "qc_summary.json"
     has_qc = _rsync_optional(f"{remote_cell}/qc/summary.json", qc_dst)
 
     if include_barcode_scores:
         _rsync_optional(
             f"{remote_cell}/barcode_scores.tsv.gz",
-            layout.data_raw / "barcode_scores.tsv.gz",
+            out_raw / "barcode_scores.tsv.gz",
         )
 
     metadata = _read_pulled_metadata(
@@ -131,16 +134,24 @@ def fetch_from_local(
     *,
     source_path: Path,
     cell_name: str = "",
+    dest_dir: Path | None = None,
 ) -> FetchResult:
     """Copy a local seqtoscore experiment directory or standalone score TSV/CSV into data/raw/."""
     layout.ensure_dirs()
+    out_raw = Path(dest_dir) if dest_dir is not None else layout.data_raw
+    out_raw.mkdir(parents=True, exist_ok=True)
     src = Path(source_path).expanduser().resolve()
     if not src.exists():
         raise FileNotFoundError(f"Source path not found: {src}")
 
     if src.is_file():
-        dst = layout.data_raw / ("variant_scores.tsv" if src.suffix == ".tsv" else src.name)
-        shutil.copy2(src, dst)
+        dst = out_raw / "variant_scores.tsv"
+        if src.suffix.lower() == ".csv":
+            import pandas as pd
+
+            pd.read_csv(src).to_csv(dst, sep="\t", index=False)
+        else:
+            shutil.copy2(src, dst)
         return FetchResult(
             scores_path=dst,
             excluded_path=None,
@@ -172,12 +183,12 @@ def fetch_from_local(
     scores_src = cell_dir / "variant_scores.tsv"
     if not scores_src.exists():
         raise FileNotFoundError(f"Expected {scores_src}")
-    scores_dst = layout.data_raw / "variant_scores.tsv"
+    scores_dst = out_raw / "variant_scores.tsv"
     shutil.copy2(scores_src, scores_dst)
 
     def _copy_if(src_p: Path, dst_name: str) -> Path | None:
         if src_p.exists():
-            out_p = layout.data_raw / dst_name
+            out_p = out_raw / dst_name
             shutil.copy2(src_p, out_p)
             return out_p
         return None
@@ -197,6 +208,50 @@ def fetch_from_local(
         cell_name=chosen_cell,
         metadata=metadata,
     )
+
+
+def tile_raw_dir(layout: ProjectLayout, tile: TileSourceConfig, *, multi_tile: bool) -> Path:
+    """Return raw data directory for a tile (data/raw/ for single-tile, data/raw/tiles/<id>/ for multi-tile)."""
+    if not multi_tile:
+        return layout.data_raw
+    safe_id = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in tile.tile_id.strip()) or "tile"
+    return layout.data_raw / "tiles" / safe_id
+
+
+def fetch_all_tiles(
+    cfg: AnalysisConfig,
+    layout: ProjectLayout,
+    *,
+    include_barcode_scores: bool = False,
+) -> list[tuple[TileSourceConfig, FetchResult]]:
+    """Fetch one or more tile score tables into data/raw/ (or data/raw/tiles/<tile_id>/)."""
+    tiles = cfg.effective_tiles()
+    multi = len(tiles) > 1 or bool(cfg.sources)
+    results: list[tuple[TileSourceConfig, FetchResult]] = []
+    for tile in tiles:
+        dest = tile_raw_dir(layout, tile, multi_tile=multi)
+        if tile.local_scores_file:
+            res = fetch_from_local(
+                layout,
+                source_path=Path(tile.local_scores_file),
+                cell_name=tile.cell_name,
+                dest_dir=dest,
+            )
+        elif tile.cluster_experiment_dir:
+            res = fetch_from_cluster(
+                layout,
+                host=tile.cluster_host or cfg.source.cluster_host or "gs",
+                experiment_dir=tile.cluster_experiment_dir,
+                cell_name=tile.cell_name,
+                include_barcode_scores=include_barcode_scores,
+                dest_dir=dest,
+            )
+        else:
+            raise ValueError(
+                f"Tile '{tile.tile_id}' must configure either cluster_experiment_dir or local_scores_file."
+            )
+        results.append((tile, res))
+    return results
 
 
 def _read_pulled_metadata(

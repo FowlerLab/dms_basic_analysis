@@ -12,7 +12,7 @@ import pandas as pd
 from dms_basic_analysis.annotate import annotate_dataset
 from dms_basic_analysis.clustering import cluster_positions, save_clustering_outputs
 from dms_basic_analysis.config import AnalysisConfig, ProjectLayout
-from dms_basic_analysis.fetch import fetch_from_cluster, fetch_from_local
+from dms_basic_analysis.fetch import fetch_all_tiles, fetch_from_cluster, fetch_from_local, tile_raw_dir
 from dms_basic_analysis.plotting import (
     plot_class_and_clinvar_histogram,
     plot_domain_architecture,
@@ -26,6 +26,7 @@ from dms_basic_analysis.plotting import (
 from dms_basic_analysis.qc_filter import (
     FilterAudit,
     apply_position_offset,
+    assemble_tiles,
     compute_replicate_correlations,
     detect_outlier_replicates,
     detect_replicate_columns,
@@ -33,6 +34,7 @@ from dms_basic_analysis.qc_filter import (
     normalize_variant_columns,
     save_filter_audit,
 )
+from dms_basic_analysis.publish import build_analysis_provenance
 from dms_basic_analysis.report import generate_report
 from dms_basic_analysis.structure import parse_mmcif_atoms
 
@@ -42,13 +44,12 @@ def read_scores_table(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, sep=sep, low_memory=False)
 
 
-def inspect_raw_scores(layout: ProjectLayout, score_prefix: str = "score") -> dict[str, Any]:
-    """Read-only inspection of pulled raw data for the agentic pre-run interview."""
-    scores_path = layout.data_raw / "variant_scores.tsv"
+def _inspect_single_raw_dir(raw_dir: Path, score_prefix: str = "score") -> dict[str, Any]:
+    scores_path = raw_dir / "variant_scores.tsv"
     if not scores_path.exists():
-        cands = sorted(layout.data_raw.glob("*scores*.tsv")) + sorted(layout.data_raw.glob("*scores*.csv"))
+        cands = sorted(raw_dir.glob("*scores*.tsv")) + sorted(raw_dir.glob("*scores*.csv"))
         if not cands:
-            raise FileNotFoundError(f"No raw score table found in {layout.data_raw}")
+            raise FileNotFoundError(f"No raw score table found in {raw_dir}")
         scores_path = cands[0]
 
     df = normalize_variant_columns(read_scores_table(scores_path))
@@ -63,7 +64,7 @@ def inspect_raw_scores(layout: ProjectLayout, score_prefix: str = "score") -> di
             rep_bcs[r] = round(float(pd.to_numeric(df[col], errors="coerce").median()), 2)
 
     prov = {}
-    prov_path = layout.data_raw / "provenance.json"
+    prov_path = raw_dir / "provenance.json"
     if prov_path.exists():
         try:
             prov = json.loads(prov_path.read_text(encoding="utf-8"))
@@ -71,7 +72,7 @@ def inspect_raw_scores(layout: ProjectLayout, score_prefix: str = "score") -> di
             pass
 
     qc = {}
-    qc_path = layout.data_raw / "qc_summary.json"
+    qc_path = raw_dir / "qc_summary.json"
     if qc_path.exists():
         try:
             qc = json.loads(qc_path.read_text(encoding="utf-8"))
@@ -108,45 +109,64 @@ def inspect_raw_scores(layout: ProjectLayout, score_prefix: str = "score") -> di
     }
 
 
+def inspect_raw_scores(layout: ProjectLayout, score_prefix: str = "score") -> dict[str, Any]:
+    """Read-only inspection of pulled raw data (single-tile or multi-tile) for the agentic pre-run interview."""
+    tiles_root = layout.data_raw / "tiles"
+    if tiles_root.is_dir():
+        tile_dirs = sorted(p for p in tiles_root.iterdir() if p.is_dir() and (p / "variant_scores.tsv").exists())
+        if tile_dirs:
+            tile_infos = []
+            for td in tile_dirs:
+                info = _inspect_single_raw_dir(td, score_prefix=score_prefix)
+                info["tile_id"] = td.name
+                tile_infos.append(info)
+            return {
+                "multi_tile": True,
+                "n_tiles": len(tile_infos),
+                "tiles": tile_infos,
+            }
+    return _inspect_single_raw_dir(layout.data_raw, score_prefix=score_prefix)
+
+
 def run_fetch_step(
     cfg: AnalysisConfig,
     layout: ProjectLayout,
     *,
     include_barcode_scores: bool = False,
 ) -> Path:
-    if cfg.source.local_scores_file:
-        res = fetch_from_local(
-            layout,
-            source_path=Path(cfg.source.local_scores_file),
-            cell_name=cfg.source.cell_name,
-        )
-    elif cfg.source.cluster_experiment_dir:
-        res = fetch_from_cluster(
-            layout,
-            host=cfg.source.cluster_host or "gs",
-            experiment_dir=cfg.source.cluster_experiment_dir,
-            cell_name=cfg.source.cell_name,
-            include_barcode_scores=include_barcode_scores,
-        )
-    else:
-        raise ValueError("Configure either source.cluster_experiment_dir or source.local_scores_file.")
-    return res.scores_path
+    results = fetch_all_tiles(cfg, layout, include_barcode_scores=include_barcode_scores)
+    return results[0][1].scores_path
 
 
 def run_filter_step(cfg: AnalysisConfig, layout: ProjectLayout) -> tuple[pd.DataFrame, FilterAudit]:
-    scores_path = layout.data_raw / "variant_scores.tsv"
-    if not scores_path.exists():
-        raise FileNotFoundError(f"Missing {scores_path}. Run `dms-analysis fetch` first.")
-    raw_df = read_scores_table(scores_path)
-    if cfg.protein.position_offset:
-        raw_df = apply_position_offset(
-            raw_df,
-            cfg.protein.position_offset,
-            min_pos=cfg.protein.position_offset_min_pos,
+    tiles = cfg.effective_tiles()
+    multi = len(tiles) > 1 or bool(cfg.sources)
+
+    if multi:
+        tile_inputs = []
+        raw_parts = []
+        for t in tiles:
+            t_path = tile_raw_dir(layout, t, multi_tile=True) / "variant_scores.tsv"
+            if not t_path.exists():
+                raise FileNotFoundError(
+                    f"Missing tile raw scores {t_path} for tile '{t.tile_id}'. Run `dms-analysis fetch` first."
+                )
+            t_df = read_scores_table(t_path)
+            tile_inputs.append((t, t_df))
+            raw_parts.append(t_df)
+        clean_df, audit = assemble_tiles(tile_inputs, cfg)
+        layout.ensure_dirs()
+        # Write concatenated raw table for downstream QC plots (e.g. plot_qc_replicates)
+        pd.concat(raw_parts, ignore_index=True).to_csv(
+            layout.data_raw / "variant_scores.tsv", sep="\t", index=False
         )
-    clean_df, audit = filter_and_reaggregate(
-        raw_df, cfg.filtering, score_prefix=cfg.assay.score_column_prefix
-    )
+    else:
+        scores_path = layout.data_raw / "variant_scores.tsv"
+        if not scores_path.exists():
+            raise FileNotFoundError(f"Missing {scores_path}. Run `dms-analysis fetch` first.")
+        raw_df = read_scores_table(scores_path)
+        clean_df, audit = assemble_tiles([(tiles[0], raw_df)], cfg)
+
     layout.ensure_dirs()
     clean_df.to_csv(layout.data_processed / "variant_scores_clean.tsv", sep="\t", index=False)
     save_filter_audit(audit, layout.data_processed / "filter_audit.json")
@@ -216,13 +236,14 @@ def run_cluster_step(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, An
 
 
 def run_plot_step(cfg: AnalysisConfig, layout: ProjectLayout) -> dict[str, dict[str, str]]:
-    raw_df = read_scores_table(layout.data_raw / "variant_scores.tsv")
+    raw_df = normalize_variant_columns(read_scores_table(layout.data_raw / "variant_scores.tsv"))
     ann_df = pd.read_csv(layout.data_processed / "variant_scores_annotated.tsv", sep="\t", low_memory=False)
     pos_df = pd.read_csv(layout.data_processed / "position_summary.tsv", sep="\t", low_memory=False)
     audit_d = json.loads((layout.data_processed / "filter_audit.json").read_text(encoding="utf-8"))
     ann_sum = json.loads((layout.data_processed / "annotation_summary.json").read_text(encoding="utf-8"))
 
-    audit_obj = FilterAudit(**audit_d)
+    valid_audit_fields = set(FilterAudit.__dataclass_fields__.keys())
+    audit_obj = FilterAudit(**{k: v for k, v in audit_d.items() if k in valid_audit_fields})
     gene = cfg.protein.gene or "TARGET"
     up_info = ann_sum.get("uniprot") or {}
     domains = up_info.get("domains") or []
@@ -330,7 +351,7 @@ def run_report_step(cfg: AnalysisConfig, layout: ProjectLayout) -> tuple[Path, P
     fig_path = layout.data_processed / "figure_manifest.json"
     figs = json.loads(fig_path.read_text(encoding="utf-8")) if fig_path.exists() else {}
 
-    return generate_report(
+    md_path, html_path = generate_report(
         cfg,
         layout,
         filter_audit=audit_d,
@@ -340,6 +361,8 @@ def run_report_step(cfg: AnalysisConfig, layout: ProjectLayout) -> tuple[Path, P
         clean_df=ann_df,
         pos_df=pos_df,
     )
+    build_analysis_provenance(cfg, layout)
+    return md_path, html_path
 
 
 def run_full_pipeline(
@@ -350,7 +373,14 @@ def run_full_pipeline(
     clinvar_skill_json: Path | None = None,
 ) -> dict[str, Any]:
     layout.ensure_dirs()
-    if not (skip_fetch_if_present and (layout.data_raw / "variant_scores.tsv").exists()):
+    tiles = cfg.effective_tiles()
+    multi = len(tiles) > 1 or bool(cfg.sources)
+    all_raw_present = (
+        all((tile_raw_dir(layout, t, multi_tile=True) / "variant_scores.tsv").exists() for t in tiles)
+        if multi
+        else (layout.data_raw / "variant_scores.tsv").exists()
+    )
+    if not (skip_fetch_if_present and all_raw_present):
         run_fetch_step(cfg, layout)
     _, audit = run_filter_step(cfg, layout)
     _, _, ann_sum = run_annotate_step(cfg, layout, clinvar_skill_json=clinvar_skill_json)

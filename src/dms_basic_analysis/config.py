@@ -11,12 +11,49 @@ import yaml
 
 @dataclass
 class SourceConfig:
-    """Where raw variant score files come from."""
+    """Where raw variant score files come from (single-tile shorthand)."""
 
     cluster_host: str = "gs"
     cluster_experiment_dir: str = ""
     cell_name: str = ""
     local_scores_file: str = ""
+
+
+@dataclass
+class TileSourceConfig:
+    """Single tile / seqtoscore cell input for multi-tile dataset assembly."""
+
+    tile_id: str = ""
+    cluster_host: str = "gs"
+    cluster_experiment_dir: str = ""
+    cell_name: str = ""
+    local_scores_file: str = ""
+    position_offset: int | None = None  # Falls back to protein.position_offset when None
+    position_offset_min_pos: int | None = None  # Falls back to protein.position_offset_min_pos when None
+    exclude_replicates: list[int] = field(default_factory=list)
+    tile_range: list[int] = field(default_factory=list)  # Optional post-offset [start, end] filter
+
+
+@dataclass
+class AssemblyConfig:
+    """How multiple tiles are combined into a single assembled variant effect map."""
+
+    overlap_policy: str = "higher_barcodes"  # "higher_barcodes" | "inverse_variance" | "first"
+    tile_scale_mode: str = "none"  # "none" | "synonymous_median" | "wt_nonsense"
+
+
+@dataclass
+class PublishConfig:
+    """Shared cluster publication metadata for ASSEMBLED_DATASETS/ and fowler-dashboard."""
+
+    dataset_id: str = ""  # Defaults to project directory name
+    track: str = ""  # Logical version track (defaults to <GENE>__<assay>[_<condition>])
+    changelog: str = ""  # Optional release note recorded in analysis_provenance.json
+    owner: str = ""  # Defaults to current OS username
+    status: str = "active"  # active | canonical | superseded | test
+    tags: list[str] = field(default_factory=list)
+    cluster_host: str = "gs"
+    cluster_assembled_root: str = "/net/fowler/vol1/shared/pipeline_outputs/ASSEMBLED_DATASETS"
 
 
 @dataclass
@@ -114,12 +151,48 @@ class AnalysisConfig:
 
     project_dir: str = "."
     source: SourceConfig = field(default_factory=SourceConfig)
+    sources: list[TileSourceConfig] = field(default_factory=list)
+    assembly: AssemblyConfig = field(default_factory=AssemblyConfig)
+    publish: PublishConfig = field(default_factory=PublishConfig)
     protein: ProteinConfig = field(default_factory=ProteinConfig)
     assay: AssayConfig = field(default_factory=AssayConfig)
     filtering: FilterConfig = field(default_factory=FilterConfig)
     annotations: AnnotationConfig = field(default_factory=AnnotationConfig)
     clustering: ClusteringConfig = field(default_factory=ClusteringConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
+
+    @property
+    def is_multi_tile(self) -> bool:
+        return len(self.sources) > 1
+
+    def effective_tiles(self) -> list[TileSourceConfig]:
+        """Return normalized list of TileSourceConfig inputs (backward-compatible with `source:`)."""
+        if self.sources:
+            out: list[TileSourceConfig] = []
+            for idx, t in enumerate(self.sources, start=1):
+                if not t.tile_id:
+                    t = TileSourceConfig(
+                        tile_id=f"tile_{idx}",
+                        cluster_host=t.cluster_host,
+                        cluster_experiment_dir=t.cluster_experiment_dir,
+                        cell_name=t.cell_name,
+                        local_scores_file=t.local_scores_file,
+                        position_offset=t.position_offset,
+                        position_offset_min_pos=t.position_offset_min_pos,
+                        exclude_replicates=list(t.exclude_replicates),
+                        tile_range=list(t.tile_range),
+                    )
+                out.append(t)
+            return out
+        return [
+            TileSourceConfig(
+                tile_id="primary",
+                cluster_host=self.source.cluster_host,
+                cluster_experiment_dir=self.source.cluster_experiment_dir,
+                cell_name=self.source.cell_name,
+                local_scores_file=self.source.local_scores_file,
+            )
+        ]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -140,9 +213,15 @@ class AnalysisConfig:
             valid = {f.name for f in fields(dc_cls)}
             return dc_cls(**{k: v for k, v in section.items() if k in valid})
 
+        raw_sources = raw.get("sources") or []
+        sources_list = [_build(TileSourceConfig, s) for s in raw_sources if isinstance(s, dict)]
+
         return cls(
             project_dir=str(raw.get("project_dir", path.parent)),
             source=_build(SourceConfig, raw.get("source")),
+            sources=sources_list,
+            assembly=_build(AssemblyConfig, raw.get("assembly")),
+            publish=_build(PublishConfig, raw.get("publish")),
             protein=_build(ProteinConfig, raw.get("protein")),
             assay=_build(AssayConfig, raw.get("assay")),
             filtering=_build(FilterConfig, raw.get("filtering")),

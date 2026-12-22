@@ -304,6 +304,56 @@ def generate_report(
             )
         md.append("")
 
+    # Multi-tile assembly & overlap QC tables when >1 tile was stitched
+    tiles_info = filter_audit.get("tiles") or []
+    overlaps_info = filter_audit.get("tile_overlaps") or []
+    if len(tiles_info) > 1:
+        md.extend(
+            [
+                f"**Multi-Tile Assembly Summary ({len(tiles_info)} tiles; overlap policy = `{cfg.assembly.overlap_policy}`, scale = `{cfg.assembly.tile_scale_mode}`).**",
+                "",
+                "| Tile | Upstream Experiment / Cell | Offset (min pos) | Assayed AA | Scored Missense | Kept Reps | Rep *r* | Syn Med | Non Med |",
+                "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for ti in tiles_info:
+            exp_short = Path(str(ti.get("cluster_experiment_dir") or "")).name or "local"
+            cell_short = str(ti.get("cell_name") or "")
+            src_lbl = f"`{exp_short}`" + (f" / `{cell_short}`" if cell_short else "")
+            off_s = f"+{ti['position_offset']} (≥{ti.get('position_offset_min_pos', 1)})" if ti.get("position_offset") else "0"
+            rng_s = f"{ti.get('pos_min')}–{ti.get('pos_max')}" if ti.get("pos_min") is not None else "—"
+            md.append(
+                f"| **`{ti['tile_id']}`** | {src_lbl} | {off_s} | {rng_s} | "
+                f"{_fmt_num(ti.get('n_missense'), 0)} | `{ti.get('kept_replicates', [])}` | "
+                f"{_fmt_num(ti.get('kept_pairwise_pearson_mean'))} | {_fmt_num(ti.get('synonymous_median'))} | "
+                f"{_fmt_num(ti.get('nonsense_median'))} |"
+            )
+        md.append("")
+        if overlaps_info:
+            md.extend(
+                [
+                    "**Tile Junction Overlap Concordance.**",
+                    "",
+                    "| Tile Pair | Overlap Positions | Shared Variants | Overlap Pearson *r* | Overlap Spearman *ρ* | Median Δ (B − A) |",
+                    "| :--- | :---: | :---: | :---: | :---: | :---: |",
+                ]
+            )
+            for ov in overlaps_info:
+                pos_list = ov.get("overlap_positions") or []
+                pos_rng = (
+                    f"{min(pos_list)}–{max(pos_list)} ({len(pos_list)} aa)"
+                    if pos_list
+                    else "0"
+                )
+                md.append(
+                    f"| `{ov['tile_a']}` ↔ `{ov['tile_b']}` | {pos_rng} | "
+                    f"{_fmt_num(ov.get('n_overlap_variants'), 0)} | "
+                    f"{_fmt_num(ov.get('overlap_pearson_r'))} | "
+                    f"{_fmt_num(ov.get('overlap_spearman_rho'))} | "
+                    f"{_fmt_num(ov.get('overlap_median_diff_b_minus_a'))} |"
+                )
+            md.append("")
+
     # Per-replicate table (1 row per replicate, with counts, barcodes, and vs-rep r/rho columns!)
     rep_rows = filter_audit.get("replicate_summary") or []
     avail_reps = filter_audit.get("available_replicates") or []

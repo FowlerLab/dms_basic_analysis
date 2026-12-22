@@ -265,9 +265,27 @@ def export_mavedb_bundle(
         f"Clean scores represent arithmetic means normalized to WT = {cfg.assay.wt_expected:.1f}; "
         f"synonymous 2.5–97.5% range: {(audit.get('synonymous_thresholds') or {}).get('lower_cutoff')}–{(audit.get('synonymous_thresholds') or {}).get('upper_cutoff')}.",
     ]
-    upstream_exp_id = (prov.get("experiment") or {}).get("id") or prov.get("experiment_id")
-    if upstream_exp_id:
-        method_parts.append(f"Upstream seqtoscore experiment ID: {upstream_exp_id}.")
+    upstream_exp_ids: list[str] = []
+    primary_exp_id = (prov.get("experiment") or {}).get("id") or prov.get("experiment_id")
+    if primary_exp_id:
+        upstream_exp_ids.append(str(primary_exp_id))
+    for t_info in audit.get("tiles") or []:
+        t_dir = str(t_info.get("cluster_experiment_dir") or "")
+        if t_dir:
+            eid = Path(t_dir).name
+            if eid and eid not in upstream_exp_ids:
+                upstream_exp_ids.append(eid)
+    if upstream_exp_ids:
+        method_parts.append(f"Upstream seqtoscore experiment ID(s): {', '.join(upstream_exp_ids)}.")
+    if len(audit.get("tiles") or []) > 1:
+        tile_desc = ", ".join(
+            f"{t.get('tile_id')} (aa {t.get('pos_min')}–{t.get('pos_max')})"
+            for t in (audit.get("tiles") or [])
+        )
+        method_parts.append(
+            f"Multi-tile assembly ({cfg.assembly.overlap_policy} overlap resolution, "
+            f"scale={cfg.assembly.tile_scale_mode}): {tile_desc}."
+        )
     method_txt = " ".join(method_parts)
 
     ext_ids: list[dict[str, Any]] = []
@@ -316,6 +334,8 @@ def export_mavedb_bundle(
             "excluded_replicates": audit.get("excluded_replicates", []),
             "n_variants_exported": int(len(scores_out)),
             "construct_vs_canonical_diffs": construct_diffs,
+            "upstream_experiment_ids": upstream_exp_ids,
+            "n_tiles": len(audit.get("tiles") or []) or 1,
         },
     }
     if contributors:

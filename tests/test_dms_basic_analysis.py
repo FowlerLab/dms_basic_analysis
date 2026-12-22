@@ -850,3 +850,157 @@ def test_tiled_region_plotting(tmp_path: Path) -> None:
     clean_df = pd.DataFrame(clean_rows)
     res_hm = plot_domain_heatmap(clean_df, pos_df, domains, "F8", tmp_path, wt_center=1.0, low_cutoff=0.8)
     assert Path(res_hm["png"]).exists()
+
+
+def test_multi_tile_assembly_sync_publish_and_catalog(tmp_path: Path) -> None:
+    """Verify multi-tile stitching, overlap QC, sync-to-seqtoscore, and ASSEMBLED_DATASETS publish/catalog."""
+    import os
+
+    from dms_basic_analysis.config import AnalysisConfig, ProjectLayout, TileSourceConfig
+    from dms_basic_analysis.publish import (
+        build_analysis_provenance,
+        build_assembled_catalog,
+        publish_assembled_dataset,
+        sync_qc_to_seqtoscore,
+    )
+    from dms_basic_analysis.qc_filter import assemble_tiles
+
+    # Simulate two overlapping tiles (e.g. RET SB1 aa 3-12 and SB2 aa 10-20, overlap at 10-12)
+    rng = np.random.default_rng(7)
+    rows_a = [
+        {"variant": "WT", "hgvs_p": "p.=", "variant_category": "WT", "wt_aa": "", "mut_aa": "", "position": np.nan, "score_1": 1.0, "score_2": 1.0, "quant_barcodes_rep_1": 50, "quant_barcodes_rep_2": 50},
+    ]
+    rows_b = [
+        {"variant": "WT", "hgvs_p": "p.=", "variant_category": "WT", "wt_aa": "", "mut_aa": "", "position": np.nan, "score_1": 1.0, "score_2": 1.0, "quant_barcodes_rep_1": 40, "quant_barcodes_rep_2": 40},
+    ]
+    for p in range(3, 13):
+        rows_a.append({"variant": f"A{p}A", "hgvs_p": f"p.Ala{p}=", "variant_category": "synonymous", "wt_aa": "A", "mut_aa": "A", "position": p, "score_1": 1.0, "score_2": 1.01, "quant_barcodes_rep_1": 12, "quant_barcodes_rep_2": 12})
+        for m in ("C", "D", "E", "G"):
+            v = float(0.2 + 0.08 * p + rng.normal(0, 0.02))
+            rows_a.append({"variant": f"A{p}{m}", "hgvs_p": f"p.Ala{p}Cys", "variant_category": "missense", "wt_aa": "A", "mut_aa": m, "position": p, "score_1": v, "score_2": v + 0.02, "quant_barcodes_rep_1": 15, "quant_barcodes_rep_2": 15})
+    for p in range(10, 21):
+        rows_b.append({"variant": f"A{p}A", "hgvs_p": f"p.Ala{p}=", "variant_category": "synonymous", "wt_aa": "A", "mut_aa": "A", "position": p, "score_1": 0.99, "score_2": 1.02, "quant_barcodes_rep_1": 25, "quant_barcodes_rep_2": 25})
+        for m in ("C", "D", "E", "G"):
+            v = float(0.2 + 0.08 * p + rng.normal(0, 0.02))
+            rows_b.append({"variant": f"A{p}{m}", "hgvs_p": f"p.Ala{p}Cys", "variant_category": "missense", "wt_aa": "A", "mut_aa": m, "position": p, "score_1": v, "score_2": v - 0.01, "quant_barcodes_rep_1": 25, "quant_barcodes_rep_2": 25})
+
+    cfg = AnalysisConfig(project_dir=str(tmp_path / "RET" / "20261222_SB1_SB2"))
+    cfg.protein.gene = "RET"
+    cfg.protein.uniprot_id = "P07949"
+    cfg.assay.assay_type = "labelseq_activity"
+    cfg.assay.condition = "No_treatment"
+    t1 = TileSourceConfig(tile_id="SB1", cluster_experiment_dir="/net/fowler/vol1/shared/pipeline_outputs/LABELSEQ/20261118_dfowler_RET_SB1-SB2_activity_basal", cell_name="RET_SB1_act__labelseq_activity__No_treatment")
+    t2 = TileSourceConfig(tile_id="SB2", cluster_experiment_dir="/net/fowler/vol1/shared/pipeline_outputs/LABELSEQ/20261118_dfowler_RET_SB1-SB2_activity_basal", cell_name="RET_sb2_act__labelseq_activity__No_treatment")
+    cfg.sources = [t1, t2]
+
+    assembled, audit = assemble_tiles([(t1, pd.DataFrame(rows_a)), (t2, pd.DataFrame(rows_b))], cfg)
+    assert len(audit.tiles) == 2
+    assert len(audit.tile_overlaps) == 1
+    assert audit.tile_overlaps[0]["overlap_positions"] == [10, 11, 12]
+    assert audit.tile_overlaps[0]["n_overlap_variants"] == 15  # 3 syn + 12 missense
+    assert audit.tile_overlaps[0]["overlap_pearson_r"] > 0.90
+    # Overlap row picks SB2 (25 BCs > 15 BCs) and records both tile_ids
+    ov_row = assembled.loc[assembled["variant"] == "A10C"].iloc[0]
+    assert ov_row["tile_id"] == "SB2"
+    assert ov_row["tile_ids"] == "SB1;SB2"
+    assert int((assembled["variant"] == "WT").sum()) == 1
+
+    # Verify sync-to-seqtoscore, provenance, publish, and catalog end-to-end
+    layout = ProjectLayout.from_root(tmp_path / "RET" / "20261222_SB1_SB2")
+    layout.ensure_dirs()
+    cfg.filtering.exclude_replicates = [3]
+    cfg.save(layout.config_path)
+    assembled.to_csv(layout.data_processed / "variant_scores_annotated.tsv", sep="\t", index=False)
+    pd.DataFrame([{"position": p, "n_missense": 4} for p in range(3, 21)]).to_csv(
+        layout.data_processed / "position_summary.tsv", sep="\t", index=False
+    )
+    from dms_basic_analysis.qc_filter import save_filter_audit
+
+    save_filter_audit(audit, layout.data_processed / "filter_audit.json")
+    (layout.data_processed / "annotation_summary.json").write_text(
+        json.dumps({"uniprot": {"gene": "RET", "uniprot_id": "P07949"}, "mane_select_check": {"status": "PASS", "ensembl_transcript_id": "ENST00000355710"}}),
+        encoding="utf-8",
+    )
+    (layout.report / "RET_variant_effect_map_report.html").write_text("<html>ok</html>", encoding="utf-8")
+
+    # Local sync-to-seqtoscore dry-run detects exclude_replicates patch
+    t1_raw = layout.data_raw / "tiles" / "SB1"
+    t1_raw.mkdir(parents=True, exist_ok=True)
+    (t1_raw / "seqtoscore_config.yaml").write_text("experiment:\n  id: test\n", encoding="utf-8")
+    t1.exclude_replicates = [3]
+    sync_res = sync_qc_to_seqtoscore(cfg, layout, apply=False)
+    assert sync_res["actions"][0]["status"] == "pending_patch"
+    assert sync_res["actions"][0]["patch"]["exclude_replicates"] == {
+        "RET_SB1_act__labelseq_activity__No_treatment": [3]
+    }
+
+    prov = build_analysis_provenance(cfg, layout)
+    assert prov["software"]["name"] == "dms_basic_analysis"
+    assert prov["assembly"]["n_tiles"] == 2
+
+    # Dry-run publish writes nothing to destination; --confirm publishes and builds catalog
+    assembled_root = tmp_path / "ASSEMBLED_DATASETS"
+    dry = publish_assembled_dataset(cfg, layout, dest_root=str(assembled_root), dry_run=True)
+    assert dry["dry_run"] is True
+    assert not assembled_root.exists()
+
+    pub = publish_assembled_dataset(cfg, layout, dest_root=str(assembled_root), note="Initial SB1+SB2 assembly", dry_run=False)
+    assert pub["published"] is True
+    assert pub["version"] == 1
+    assert (assembled_root / "assembled_datasets.tsv").exists()
+    assert (assembled_root / "assembled_datasets.html").exists()
+    latest_link = assembled_root / "RET" / "latest_labelseq_activity_No_treatment"
+    assert latest_link.is_symlink()
+    assert os.readlink(latest_link) == "20261222_SB1_SB2"
+
+    # Immutable snapshot guard: re-publishing identical dataset_id without force fails
+    import pytest
+
+    with pytest.raises(FileExistsError):
+        publish_assembled_dataset(cfg, layout, dest_root=str(assembled_root), dry_run=False)
+
+    # Publishing v2 on the same track auto-supersedes v1 and updates latest symlink
+    cfg.publish.dataset_id = "20261223_SB1_SB2_v2"
+    cfg.publish.status = "canonical"
+    pub2 = publish_assembled_dataset(
+        cfg, layout, dest_root=str(assembled_root), note="Frozen canonical v2", dry_run=False
+    )
+    assert pub2["version"] == 2
+    assert pub2["supersedes"] == "20261222_SB1_SB2"
+    assert os.readlink(latest_link) == "20261223_SB1_SB2_v2"
+
+    cat_df = pd.read_csv(assembled_root / "assembled_datasets.tsv", sep="\t")
+    assert len(cat_df) == 2
+    by_id = cat_df.set_index("dataset_id")
+    assert by_id.loc["20261222_SB1_SB2", "status"] == "superseded"
+    assert by_id.loc["20261223_SB1_SB2_v2", "status"] == "canonical"
+    assert int(by_id.loc["20261223_SB1_SB2_v2", "version"]) == 2
+    assert by_id.loc["20261223_SB1_SB2_v2", "supersedes"] == "20261222_SB1_SB2"
+    assert by_id.loc["20261223_SB1_SB2_v2", "changelog"] == "Frozen canonical v2"
+    assert "latest_labelseq_activity_No_treatment" in str(by_id.loc["20261223_SB1_SB2_v2", "latest_symlink"])
+
+    # Canonical snapshot cannot be auto-superseded without replace_canonical=True
+    cfg.publish.dataset_id = "20261224_SB1_SB2_v3"
+    cfg.publish.status = "active"
+    with pytest.raises(RuntimeError, match="canonical"):
+        publish_assembled_dataset(cfg, layout, dest_root=str(assembled_root), dry_run=False)
+
+    # Upstream SHA-256 freshness detection in build_assembled_catalog
+    upstream_ws = tmp_path / "pipeline_outputs" / "LABELSEQ" / "20261118_dfowler_RET_SB1-SB2_activity_basal"
+    cell_dir = upstream_ws / "scores" / "RET_SB1_act__labelseq_activity__No_treatment"
+    cell_dir.mkdir(parents=True, exist_ok=True)
+    scores_file = cell_dir / "variant_scores.tsv"
+    scores_file.write_text("variant\tscore_mean\nWT\t1.0\n", encoding="utf-8")
+    # Update v2 provenance to point at our local mock upstream with a mismatched SHA-256
+    v2_prov_p = assembled_root / "RET" / "20261223_SB1_SB2_v2" / "analysis_provenance.json"
+    v2_prov = json.loads(v2_prov_p.read_text(encoding="utf-8"))
+    v2_prov["assembly"]["tiles"][0]["upstream_experiment_dir"] = str(upstream_ws)
+    v2_prov["assembly"]["tiles"][0]["scores_sha256"] = "0000000000000000"
+    v2_prov_p.write_text(json.dumps(v2_prov, indent=2), encoding="utf-8")
+
+    build_assembled_catalog(assembled_root, pipeline_outputs_root=tmp_path / "pipeline_outputs")
+    cat_stale = pd.read_csv(assembled_root / "assembled_datasets.tsv", sep="\t").set_index("dataset_id")
+    assert cat_stale.loc["20261223_SB1_SB2_v2", "freshness"] == "stale_upstream"
+    assert "upstream changed" in str(cat_stale.loc["20261223_SB1_SB2_v2", "warnings"])
+
+

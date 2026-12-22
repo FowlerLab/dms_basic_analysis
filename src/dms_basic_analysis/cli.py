@@ -27,6 +27,12 @@ from dms_basic_analysis.pipeline import (
     run_plot_step,
     run_report_step,
 )
+from dms_basic_analysis.publish import (
+    build_analysis_provenance,
+    build_assembled_catalog,
+    publish_assembled_dataset,
+    sync_qc_to_seqtoscore,
+)
 
 
 def _load_project(project_dir: str) -> tuple[AnalysisConfig, ProjectLayout]:
@@ -374,6 +380,84 @@ def mavedb_compare(project_dir: str, annotations_dir: str) -> None:
         res = compare_local_vs_mavedb_mappings(layout, ann_dir)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+
+
+@main.command("sync-to-seqtoscore")
+@click.argument("project_dir")
+@click.option("--apply", is_flag=True, help="Patch local seqtoscore config.yaml files (default is dry-run preview).")
+@click.option(
+    "--seqtoscore-bin",
+    default="$HOME/antigravity/seqtoscore/.venv/bin/seqtoscore",
+    show_default=True,
+    help="Cluster seqtoscore binary path for generated re-score commands.",
+)
+def sync_to_seqtoscore_cmd(project_dir: str, apply: bool, seqtoscore_bin: str) -> None:
+    """Preview or apply QC learnings (excluded reps, coordinate offsets) back to upstream seqtoscore configs."""
+    cfg, layout = _load_project(project_dir)
+    res = sync_qc_to_seqtoscore(cfg, layout, apply=apply, seqtoscore_bin=seqtoscore_bin)
+    click.echo(json.dumps(res, indent=2))
+
+
+@main.command("publish")
+@click.argument("project_dir")
+@click.option(
+    "--dest",
+    default="",
+    help="Destination ASSEMBLED_DATASETS root (local path or host:/path; defaults to publish.cluster_assembled_root).",
+)
+@click.option("--cluster-host", default="", help="Optional SSH host override (e.g., gs).")
+@click.option("--status", default="", help="Override dataset status (active|canonical|superseded|test).")
+@click.option("--note", default="", help="Short changelog note recorded in analysis_provenance.json.")
+@click.option("--replace-canonical", is_flag=True, help="Allow superseding an existing frozen canonical release on this track.")
+@click.option("--force", is_flag=True, help="Allow overwriting an existing snapshot directory with the same dataset_id.")
+@click.option("--confirm", is_flag=True, help="Actually copy/rsync bundle, update latest symlink, and refresh catalog (default is dry-run).")
+def publish_cmd(
+    project_dir: str,
+    dest: str,
+    cluster_host: str,
+    status: str,
+    note: str,
+    replace_canonical: bool,
+    force: bool,
+    confirm: bool,
+) -> None:
+    """Publish an immutable curated bundle to ASSEMBLED_DATASETS/ with auto-supersede and latest symlink."""
+    cfg, layout = _load_project(project_dir)
+    if status:
+        cfg.publish.status = status
+        cfg.save(layout.config_path)
+    try:
+        res = publish_assembled_dataset(
+            cfg,
+            layout,
+            dest_root=dest or None,
+            cluster_host=cluster_host or None,
+            note=note,
+            replace_canonical=replace_canonical,
+            force=force,
+            dry_run=not confirm,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+
+
+@main.command("catalog")
+@click.argument("assembled_root")
+@click.option("-o", "--output-dir", default="", help="Optional output dir for assembled_datasets.{tsv,html}.")
+@click.option(
+    "--pipeline-outputs-root",
+    default="",
+    help="Optional pipeline_outputs root for checking upstream seqtoscore SHA-256 freshness.",
+)
+def catalog_cmd(assembled_root: str, output_dir: str, pipeline_outputs_root: str) -> None:
+    """Rebuild assembled_datasets.tsv and assembled_datasets.html under ASSEMBLED_DATASETS/."""
+    res = build_assembled_catalog(
+        Path(assembled_root),
+        output_dir=Path(output_dir) if output_dir else None,
+        pipeline_outputs_root=Path(pipeline_outputs_root) if pipeline_outputs_root else None,
+    )
     click.echo(json.dumps(res, indent=2))
 
 
