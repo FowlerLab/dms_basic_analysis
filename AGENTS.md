@@ -4,7 +4,7 @@ This file provides practical instructions for AI agents (Antigravity, Claude Cod
 
 ## 1. What This Repo Does
 
-`dms_basic_analysis` is the downstream Tier-3 sibling of [`bclconvert`](https://github.com/FowlerLab/bclconvert), [`subassembly_lite`](https://github.com/FowlerLab/subassembly_lite), and [`seqtoscore`](https://github.com/FowlerLab/seqtoscore). It takes scored deep mutational scanning (DMS) outputs from `seqtoscore` (or any generic variant score table) and produces an organized project directory (`~/projects/<GENE>/`), publication-style DMS figures, score-projected 3D structures, position-clustering & variant-effect-predictor analyses, and a concise **Variant Effect Map Report** (Markdown + self-contained interactive HTML).
+`dms_basic_analysis` is the downstream Tier-3 sibling of [`bclconvert`](https://github.com/FowlerLab/bclconvert), [`subassembly_lite`](https://github.com/FowlerLab/subassembly_lite), [`seqtoscore`](https://github.com/FowlerLab/seqtoscore), and [`fowler-dashboard`](https://github.com/FowlerLab/fowler-dashboard). It takes single- or multi-tile scored deep mutational scanning (DMS) outputs from `seqtoscore` (or any generic variant score table) and produces an organized project directory (`~/projects/<GENE>/<YYYYMMDD_label>/`), stitched multi-tile datasets, publication-style DMS figures, score-projected 3D structures, position-clustering & variant-effect-predictor analyses, MaveDB private drafts, concise **Variant Effect Map Reports** (Markdown + self-contained interactive HTML), and versioned cluster snapshots in `/net/fowler/vol1/shared/pipeline_outputs/ASSEMBLED_DATASETS/`.
 
 - **Scope:** Downstream variant-level QC/filtering (e.g., excluding bad replicates), biological & structural annotation (UniProt/InterPro domains, AlphaFold RSA/burial/secondary structure/pLDDT), position substitution-profile clustering, clinical & population variant analysis (ClinVar ≥1★ + SpliceAI ≤ 0.20 + gnomAD v4), variant effect predictor comparison (AlphaMissense + REVEL), publication figures, and Variant Effect Map reporting.
 - **Zero external binary dependencies:** Do **not** introduce shell calls to PyMOL, DSSP, FreeSASA, Rscript, Conda, or Docker. Everything runs cleanly inside `uv` via pure Python + PyPI wheels (`click`, `numpy`, `pandas`, `scipy`, `scikit-learn`, `matplotlib`, `pyyaml`, `requests`).
@@ -18,12 +18,13 @@ dms_basic_analysis/
 ├── CLAUDE.md                             # Pointer to AGENTS.md
 ├── README.md                             # User-facing quickstart & feature summary
 ├── src/dms_basic_analysis/
-│   ├── cli.py                            # Click CLI: init, fetch, inspect, filter, annotate, cluster, plot, report, run, mavedb
-│   ├── config.py                         # AnalysisConfig dataclasses + YAML I/O + ProjectLayout (`~/projects/<GENE>`)
-│   ├── fetch.py                          # Read-only pull from UW GS cluster (`ssh -o BatchMode=yes` / `rsync`) or local dir
-│   ├── qc_filter.py                      # Replicate correlations, auto outlier-rep detection, re-aggregation & syn classification
+│   ├── cli.py                            # Click CLI: init, fetch, inspect, filter, annotate, cluster, plot, report, run, mavedb, sync-to-seqtoscore, publish, catalog
+│   ├── config.py                         # AnalysisConfig, TileSourceConfig, AssemblyConfig, PublishConfig + ProjectLayout (`~/projects/<GENE>/<YYYYMMDD_label>`)
+│   ├── fetch.py                          # Read-only single/multi-tile pull from UW GS cluster (`ssh -o BatchMode=yes` / `rsync`) or local dir
+│   ├── qc_filter.py                      # Replicate correlations, auto outlier-rep detection, gapped position offsets, multi-tile assembly & overlap QC
 │   ├── annotate.py                       # UniProt/InterPro domains, MANE GRCh38 SNV map, AlphaFold DB + AlphaMissense, REVEL, gnomAD v4, ClinVar + SpliceAI
 │   ├── mavedb.py                         # MaveDB MaveHGVS export, private-draft API upload (X-API-key), and /variant-details fetch
+│   ├── publish.py                        # Pure-Python stdlib-safe ASSEMBLED_DATASETS/ publisher, track versioning, latest_<track> symlinks, upstream freshness & catalog + sync-to-seqtoscore
 │   ├── structure.py                      # Pure-Python mmCIF parser, vectorized Shrake-Rupley RSA, DSSP-lite 2° structure, B-factor .cif/.pdb writer
 │   ├── clustering.py                     # Position 20-AA profile matrix, Ward hierarchical clustering, silhouette k, biochemical archetype interpretation
 │   ├── palette.py                        # Official Fowler Lab clinical & 25-stop diverging score color palette
@@ -83,12 +84,21 @@ uv run dms-analysis inspect ~/projects/ETV6
 MPLCONFIGDIR=/tmp/mpl_cache uv run dms-analysis run ~/projects/ETV6
 
 # 5. Re-compile report after updating agent-curated narrative.yaml (zero refetch/recompute)
-uv run dms-analysis report ~/projects/ETV6 --narrative ~/projects/ETV6/report/narrative.yaml
+uv run dms-analysis report ~/projects/ETV6/20261218_basal --narrative ~/projects/ETV6/20261218_basal/report/narrative.yaml
+
+# 6. Sync QC decisions (excluded reps / offsets) back to seqtoscore (dry-run by default)
+uv run dms-analysis sync-to-seqtoscore ~/projects/ETV6/20261218_basal
+
+# 7. Publish immutable versioned snapshot to gs:/net/fowler/vol1/shared/pipeline_outputs/ASSEMBLED_DATASETS/
+uv run dms-analysis publish ~/projects/ETV6/20261218_basal               # dry-run preview
+uv run dms-analysis publish ~/projects/ETV6/20261218_basal --confirm --note "Initial ETV6 basal map"
+uv run dms-analysis catalog /net/fowler/vol1/shared/pipeline_outputs/ASSEMBLED_DATASETS
 ```
 
 ## 5. Strict Cluster & Data Safety Rules
 
-- **Strictly read-only on `gs`:** `dms_basic_analysis` **never writes, modifies, or deletes** anything on the UW GS cluster (`/net/fowler/vol1/shared/...`). It only pulls score files and lightweight provenance/QC metadata via `ssh -o BatchMode=yes gs` / `rsync` into local `~/projects/<GENE>/data/raw/`.
+- **Read-only on `raw_data/`, `reference_data/`, and upstream `seqtoscore` runs:** `fetch` and `inspect` are strictly read-only on `gs`. `sync-to-seqtoscore` defaults to dry-run and only emits config patches / Stage 2 commands for remote cluster workspaces.
+- **Guarded publication to `ASSEMBLED_DATASETS/` only:** `dms-analysis publish` is the sole command that writes to the cluster, targeting ONLY `/net/fowler/vol1/shared/pipeline_outputs/ASSEMBLED_DATASETS/<GENE>/<dataset_id>/` and its `assembled_datasets.{tsv,html}` catalog. It defaults to dry-run (`--confirm` required), enforces immutable snapshots (never overwriting existing snapshots without `--force`), auto-supersedes prior `active` snapshots on the same `dataset_track`, refuses to replace a `canonical` snapshot without `--replace-canonical`, and atomically updates relative `latest_<track_slug>` symlinks.
 - **Never ask the user for passwords or Duo codes:** Always rely on an existing `ssh -MNf gs` ControlMaster session. If `ssh -o BatchMode=yes gs` fails, politely ask the user to run `ssh -MNf gs` in their terminal.
 - **Never fabricate literature citations or database metrics:** All PMIDs/DOIs placed in `narrative.yaml` MUST be verified via PubMed / literature search tools during the session, and all numbers in prose MUST match `filter_audit.json`, `annotation_summary.json`, and `position_clusters_summary.json`.
 
@@ -131,4 +141,5 @@ When a user asks you to analyze a new DMS dataset, **do not dump a long question
 - **Manuscript prose report style (`report.py`):** Write `narrative.yaml` in cohesive scientific paragraphs (zero bullet lists in body prose), integrate numbered main tables (`Table 1`–`Table 7`) and figures (`Figure 1`–`Figure 8`), include a `P/LP` vs. `B/LB` ROC curve in Figure 6, and place the complete scored ClinVar control table at the bottom as Supplementary `Table S1` (`#table-s1`).
 - **Lazy Matplotlib imports (`plotting.py`):** Keep `matplotlib` imported inside plotting helpers with `matplotlib.use("Agg")` so CLI startup and non-plotting commands remain instant and headless-safe.
 - **Mandatory MaveDB mapping cross-check (`mavedb.py`):** Whenever MaveDB annotations are fetched (`dms-analysis mavedb fetch-annotations` or `dms-analysis mavedb compare`), ALWAYS run `compare_local_vs_mavedb_mappings()` to pressure-test our local MANE Select GRCh38 SNV coordinates, cDNA (`c.`) mappings, ClinVar hits, and gnomAD hits against MaveDB's `/variant-details` reverse-translation output, inspect `mapping_comparison_summary.json` and `mapping_discrepancies.tsv`, and report any discrepancies explicitly to the user.
+- **Stdlib-safe catalog module (`publish.py`):** Keep top-level imports in `publish.py` strictly Python stdlib (lazy-importing `yaml`, `pandas`, and internal modules inside non-catalog functions) so the cluster cron (`~/antigravity/bin/refresh_catalogs.sh`) can execute `build_assembled_catalog()` directly with `/usr/bin/python3` and `PYTHONPATH` with zero cluster `.venv`.
 - **Offline deterministic tests (`tests/test_dms_basic_analysis.py`):** Every new analysis feature or bug fix must add a deterministic offline test (zero live HTTP calls) and pass `MPLCONFIGDIR=/tmp/mpl_cache uv run pytest -v`.

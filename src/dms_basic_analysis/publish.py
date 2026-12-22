@@ -919,6 +919,10 @@ def _check_upstream_freshness(
                     cand = pipeline_outputs_root.joinpath(*parts[idx:])
                     break
         scores_p = (cand / "scores" / cell / "variant_scores.tsv") if cell else (cand / "variant_scores.tsv")
+        if not scores_p.is_file() and not cell and (cand / "scores").is_dir():
+            cands = sorted((cand / "scores").glob("*/variant_scores.tsv"))
+            if len(cands) == 1:
+                scores_p = cands[0]
         if not scores_p.is_file():
             continue
         checked += 1
