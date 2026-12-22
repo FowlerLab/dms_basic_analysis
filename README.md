@@ -57,6 +57,7 @@ uv run dms-analysis catalog /net/fowler/vol1/shared/pipeline_outputs/ASSEMBLED_D
 
 ## Documentation
 
+- **[Visual Lab Guide (2-page Quick Reference + Printable PDF)](https://fowler-web.gs.washington.edu/#guides/dms_basic_analysis)** — Live guide hosted in the Fowler Lab Dashboard ([Architecture Overview](https://fowler-web.gs.washington.edu/#guides/overview))
 - **[Methods, External Annotations & Statistical Procedures](docs/methods_and_annotations.md)** — Detailed methods covering QC math, every external database/API, GRCh38 genomic coordinate handling, SpliceAI filtering, structural RSA, clustering, OddsPath calibration, and dated project versioning.
 - **[Agentic Interview Workflow & Report Rubric](docs/agentic_interview_workflow.md)** — Scientist interview protocol, `narrative.yaml` manuscript-prose schema, and report compilation workflow.
 - **[AGENTS.md](AGENTS.md)** — Operational guide, CLI reference, cluster safety rules, and critical invariants for AI coding/research agents.
