@@ -197,6 +197,8 @@ def generate_report(
     sa_cut = cv.get("max_spliceai_cutoff", 0.20)
     md.extend(
         [
+            "<!-- OVERVIEW_SVG -->",
+            "",
             f"**Table 1. Summary of {gene} variant effect map metrics and external benchmarks.**",
             "",
             "| Metric | Value |",
@@ -690,15 +692,413 @@ def generate_report(
             clean_df=clean_df,
             pos_df=pos_df,
         )
+        overview_svg_html = _build_overview_svg_html(
+            gene=gene,
+            cfg=cfg,
+            filter_audit=filter_audit,
+            annotation_summary=annotation_summary,
+            clean_df=clean_df,
+            pos_df=pos_df,
+        )
+        kpi_items = _build_headline_kpis(
+            gene=gene,
+            cfg=cfg,
+            filter_audit=filter_audit,
+            annotation_summary=annotation_summary,
+            clean_df=clean_df,
+            pos_df=pos_df,
+            prot_len=prot_len,
+            n_mis=n_mis,
+            theo_mis=theo_mis,
+            cov_pct=cov_pct,
+            pos_scored=pos_scored,
+            is_tiled=is_tiled,
+        )
         html_doc = _render_html_report(
             title=title,
             md_text=md_text,
             figure_paths=figure_paths,
             viewer_html=viewer_html,
+            overview_svg_html=overview_svg_html,
+            kpi_items=kpi_items,
         )
         html_path.write_text(html_doc, encoding="utf-8")
 
     return md_path, html_path
+
+
+def _build_headline_kpis(
+    *,
+    gene: str,
+    cfg: AnalysisConfig,
+    filter_audit: dict[str, Any],
+    annotation_summary: dict[str, Any],
+    clean_df: pd.DataFrame,
+    pos_df: pd.DataFrame,
+    prot_len: int,
+    n_mis: int,
+    theo_mis: int,
+    cov_pct: float,
+    pos_scored: int,
+    is_tiled: bool,
+) -> list[dict[str, str]]:
+    """Build 4 concise top-level headline metrics for the editorial report masthead."""
+    cv = annotation_summary.get("clinvar") or {}
+    vep = annotation_summary.get("vep") or {}
+    syn_t = filter_audit.get("synonymous_thresholds") or {}
+    scored_pos = pos_df.loc[pos_df["n_missense"] > 0, "position"]
+
+    if is_tiled and len(scored_pos) > 0:
+        lo, hi = int(scored_pos.min()), int(scored_pos.max())
+        tile_len = hi - lo + 1
+        tile_theo = tile_len * 19
+        tile_cov = 100.0 * n_mis / max(tile_theo, 1)
+        kpi1 = {
+            "label": "Tile missense coverage",
+            "value": f"{tile_cov:.1f}%",
+            "note": f"{n_mis:,} of {tile_theo:,} · aa {lo}–{hi}",
+        }
+    else:
+        kpi1 = {
+            "label": "Missense coverage",
+            "value": f"{cov_pct:.1f}%",
+            "note": f"{n_mis:,} of {theo_mis:,} · {pos_scored}/{prot_len} aa",
+        }
+
+    kept = filter_audit.get("kept_replicates") or []
+    excl = filter_audit.get("excluded_replicates") or []
+    rep_r = filter_audit.get("kept_pairwise_pearson_mean")
+    excl_note = f" · Rep {','.join(str(x) for x in excl)} excl" if excl else " · all reps kept"
+    kpi2 = {
+        "label": "Replicate agreement",
+        "value": f"r = {_fmt_num(rep_r)}" if rep_r is not None else f"{len(kept)} rep(s)",
+        "note": f"Kept [{','.join(str(x) for x in kept)}]{excl_note}",
+    }
+
+    auroc = cv.get("auroc_plp_vs_blb") or cv.get("auroc_plp_vs_syn")
+    n_plp = int(cv.get("n_plp") or 0)
+    n_blb = int(cv.get("n_blb") or 0)
+    min_st = int(cv.get("min_stars", 1))
+    if auroc is not None and n_plp > 0:
+        op_hi = (cv.get("odds_path_high") or {}).get("ps3")
+        op_lo = (cv.get("odds_path_low") or {}).get("ps3")
+        best_op = max([v for v in (op_hi, op_lo) if v is not None], default=None)
+        op_str = f" · OddsPath {best_op:.2f}" if best_op is not None else ""
+        kpi3 = {
+            "label": f"ClinVar ≥{min_st}★ AUROC",
+            "value": f"{float(auroc):.3f}",
+            "note": f"{n_plp} P/LP vs {n_blb} B/LB{op_str}",
+        }
+    else:
+        kpi3 = {
+            "label": "Synonymous 2.5–97.5%",
+            "value": f"{_fmt_num(syn_t.get('lower_cutoff'), 2)}–{_fmt_num(syn_t.get('upper_cutoff'), 2)}",
+            "note": f"Median {_fmt_num(syn_t.get('synonymous_median'), 3)} (WT {cfg.assay.wt_expected:.1f})",
+        }
+
+    am_rho = (vep.get("alphamissense") or {}).get("spearman_rho")
+    am_n = int((vep.get("alphamissense") or {}).get("n") or 0)
+    rev_rho = (vep.get("revel") or {}).get("spearman_rho")
+    if am_rho is not None:
+        rev_note = f" · REVEL ρ = {float(rev_rho):.3f}" if rev_rho is not None else f" · n = {am_n:,}"
+        kpi4 = {
+            "label": "AlphaMissense Spearman",
+            "value": f"ρ = {float(am_rho):.3f}",
+            "note": f"n = {am_n:,}{rev_note}" if rev_rho is None else f"n = {am_n:,}{rev_note}",
+        }
+    else:
+        kpi4 = {
+            "label": "Scored variants",
+            "value": f"{int(filter_audit.get('n_output_variants') or len(clean_df)):,}",
+            "note": f"{gene} ({cfg.assay.assay_type})",
+        }
+
+    return [kpi1, kpi2, kpi3, kpi4]
+
+
+def _build_overview_svg_html(
+    *,
+    gene: str,
+    cfg: AnalysisConfig,
+    filter_audit: dict[str, Any],
+    annotation_summary: dict[str, Any],
+    clean_df: pd.DataFrame,
+    pos_df: pd.DataFrame,
+) -> str:
+    """Build a gene-agnostic research-visuals subtractive inline SVG summarizing domain medians & ClinVar separation."""
+    up = annotation_summary.get("uniprot") or {}
+    cv = annotation_summary.get("clinvar") or {}
+    syn_t = filter_audit.get("synonymous_thresholds") or {}
+    wt = float(cfg.assay.wt_expected if cfg.assay.wt_expected is not None else 1.0)
+    low_cut = syn_t.get("lower_cutoff")
+    high_cut = syn_t.get("upper_cutoff")
+
+    if pos_df.empty or "position" not in pos_df.columns or "mean_score" not in pos_df.columns:
+        return ""
+
+    prot_len = int(up.get("length") or pos_df["position"].max() or 1)
+    domains = list(up.get("domains") or [])
+    dpal = _domain_palette(domains) if domains else {}
+
+    # Compute domain-level medians on scored positions
+    dom_stats: list[dict[str, Any]] = []
+    valid_pos = pos_df.dropna(subset=["mean_score"])
+    if valid_pos.empty:
+        return ""
+
+    if domains:
+        for d in domains:
+            ds, de = int(d["start"]), int(d["end"])
+            sub = valid_pos[(valid_pos["position"] >= ds) & (valid_pos["position"] <= de)]
+            if sub.empty:
+                continue
+            med = float(sub["mean_score"].median())
+            plddt = float(sub["plddt"].mean()) if "plddt" in sub.columns and sub["plddt"].notna().any() else None
+            dom_stats.append(
+                {
+                    "name": str(d["name"]),
+                    "start": ds,
+                    "end": de,
+                    "median": med,
+                    "n_pos": int(len(sub)),
+                    "plddt": plddt,
+                    "color": dpal.get(str(d["name"]), "#1D7AAB"),
+                    "is_linker": "linker" in str(d["name"]).lower() or "unannotated" in str(d["name"]).lower(),
+                }
+            )
+    else:
+        lo, hi = int(valid_pos["position"].min()), int(valid_pos["position"].max())
+        dom_stats.append(
+            {
+                "name": f"{gene} assayed region",
+                "start": lo,
+                "end": hi,
+                "median": float(valid_pos["mean_score"].median()),
+                "n_pos": int(len(valid_pos)),
+                "plddt": None,
+                "color": "#1D7AAB",
+                "is_linker": False,
+            }
+        )
+
+    if not dom_stats:
+        return ""
+
+    # Determine score range for Panel A
+    y_vals = [wt] + [d["median"] for d in dom_stats]
+    if low_cut is not None:
+        y_vals.append(float(low_cut))
+    if high_cut is not None:
+        y_vals.append(float(high_cut))
+    y_min = min(y_vals) - 0.25
+    y_max = max(y_vals) + 0.25
+    if y_max - y_min < 0.8:
+        mid = 0.5 * (y_min + y_max)
+        y_min, y_max = mid - 0.4, mid + 0.4
+
+    x0, x1 = 68.0, 920.0
+    ya_bot, ya_top = 132.0, 48.0
+
+    def _x_pos(aa: float) -> float:
+        return x0 + (max(1.0, min(float(prot_len), aa)) - 1.0) / max(1.0, float(prot_len - 1)) * (x1 - x0)
+
+    def _y_sc(val: float) -> float:
+        u = (val - y_min) / max(1e-6, y_max - y_min)
+        return ya_bot - max(0.0, min(1.0, u)) * (ya_bot - ya_top)
+
+    y_wt = _y_sc(wt)
+    panel_a_parts: list[str] = []
+    cut_txt_bits = [f"WT = {wt:.2f}"]
+    if low_cut is not None and high_cut is not None:
+        cut_txt_bits.insert(0, f"Synonymous 2.5–97.5% = {float(low_cut):.2f}–{float(high_cut):.2f}")
+    panel_a_parts.append(f'<text x="20" y="24" class="rv-lbl">Domain positional median score across {html.escape(gene)} ({prot_len:,} aa)</text>')
+    panel_a_parts.append(f'<text x="940" y="24" text-anchor="end" class="rv-sub">{html.escape(" · ".join(cut_txt_bits))}</text>')
+
+    # Baselines & Y ticks
+    panel_a_parts.append(f'<line x1="{x0:.1f}" y1="{ya_bot:.1f}" x2="{x1:.1f}" y2="{ya_bot:.1f}" class="rv-axis"/>')
+    panel_a_parts.append(f'<line x1="{x0:.1f}" y1="{y_wt:.1f}" x2="{x1:.1f}" y2="{y_wt:.1f}" class="rv-wt"/>')
+    if low_cut is not None:
+        yl = _y_sc(float(low_cut))
+        panel_a_parts.append(f'<line x1="{x0:.1f}" y1="{yl:.1f}" x2="{x1:.1f}" y2="{yl:.1f}" stroke="#1D7AAB" stroke-width="1.1" stroke-dasharray="4 3" opacity="0.75"/>')
+    if high_cut is not None:
+        yh = _y_sc(float(high_cut))
+        panel_a_parts.append(f'<line x1="{x0:.1f}" y1="{yh:.1f}" x2="{x1:.1f}" y2="{yh:.1f}" class="rv-cut"/>')
+
+    for tick_v in (y_min, wt, y_max):
+        yt = _y_sc(tick_v)
+        panel_a_parts.append(f'<text x="{x0 - 8:.1f}" y="{yt + 4:.1f}" text-anchor="end" class="rv-sub">{tick_v:.1f}</text>')
+
+    # Backbone
+    panel_a_parts.append(f'<line x1="{x0:.1f}" y1="158" x2="{x1:.1f}" y2="158" stroke="#D8DCE0" stroke-width="3"/>')
+    panel_a_parts.append(f'<text x="{x0:.1f}" y="186" class="rv-sub">1</text>')
+    panel_a_parts.append(f'<text x="{x1:.1f}" y="186" text-anchor="end" class="rv-sub">{prot_len:,} aa</text>')
+
+    # Draw domain plateaus & blocks
+    last_label_x = -999.0
+    for d in sorted(dom_stats, key=lambda item: item["start"]):
+        dx0 = _x_pos(d["start"])
+        dx1 = max(dx0 + 6.0, _x_pos(d["end"]))
+        dw = dx1 - dx0
+        cx = 0.5 * (dx0 + dx1)
+        ym = _y_sc(d["median"])
+        delta = d["median"] - wt
+        if high_cut is not None and d["median"] > float(high_cut):
+            bar_col = "#943744"
+            fill_col = "#CA7682"
+        elif low_cut is not None and d["median"] < float(low_cut):
+            bar_col = "#176082"
+            fill_col = "#63A1C4"
+        else:
+            bar_col = d["color"] if not d["is_linker"] else "#99C8DC"
+            fill_col = "#E4F1F6"
+
+        top_r = min(ym, y_wt)
+        h_r = max(2.5, abs(ym - y_wt))
+        panel_a_parts.append(f'<rect x="{dx0:.1f}" y="{top_r:.1f}" width="{dw:.1f}" height="{h_r:.1f}" fill="{fill_col}" opacity="0.32"/>')
+        panel_a_parts.append(f'<line x1="{dx0:.1f}" y1="{ym:.1f}" x2="{dx1:.1f}" y2="{ym:.1f}" stroke="{bar_col}" stroke-width="2.4"/>')
+        if cx - last_label_x >= 46:
+            lbl_y = min(ym, y_wt) - 6.0
+            lbl_y = max(38.0, lbl_y)
+            weight_style = f'fill:{bar_col};font-weight:700;' if abs(delta) >= 0.2 else 'fill:#111111;font-weight:600;'
+            panel_a_parts.append(f'<text x="{cx:.1f}" y="{lbl_y:.1f}" text-anchor="middle" style="{weight_style}font-size:12px;font-variant-numeric:tabular-nums;">{d["median"]:.2f}</text>')
+            last_label_x = cx
+
+        # Domain block along backbone
+        if d["is_linker"]:
+            panel_a_parts.append(f'<rect x="{dx0:.1f}" y="151" width="{dw:.1f}" height="14" rx="2" fill="#E4F1F6" stroke="#99C8DC" stroke-width="1"/>')
+            if dw >= 110:
+                short_n = html.escape(d["name"][:22])
+                panel_a_parts.append(f'<text x="{cx:.1f}" y="186" text-anchor="middle" class="rv-sub">{short_n} ({d["start"]}–{d["end"]})</text>')
+        else:
+            block_col = "#943744" if (high_cut is not None and d["median"] > float(high_cut)) else (d["color"] or "#1D7AAB")
+            panel_a_parts.append(f'<rect x="{dx0:.1f}" y="146" width="{dw:.1f}" height="24" rx="2" fill="{block_col}"/>')
+            if dw >= 42:
+                max_ch = max(3, int(dw / 7.5))
+                short_n = html.escape(d["name"][:max_ch])
+                panel_a_parts.append(f'<text x="{cx:.1f}" y="162" text-anchor="middle" style="fill:#FFFFFF;font-size:11.5px;font-weight:600;">{short_n}</text>')
+
+    # Panel B: ClinVar >=min_stars (SpliceAI filtered) strip plot when controls exist
+    mis = clean_df[clean_df["variant_category"] == "missense"].copy() if "variant_category" in clean_df.columns else pd.DataFrame()
+    min_stars = int(cv.get("min_stars", 1))
+    sa_cut = float(cv.get("max_spliceai_cutoff", 0.20))
+    has_clinvar_panel = False
+    panel_b_parts: list[str] = []
+
+    if not mis.empty and "clinvar_class" in mis.columns and "clinvar_stars" in mis.columns:
+        pass_sa = mis["clinvar_pass_spliceai"].fillna(True) if "clinvar_pass_spliceai" in mis.columns else pd.Series(True, index=mis.index)
+        cv_hi = mis[(mis["clinvar_stars"].fillna(-1) >= min_stars) & pass_sa & mis["score_clean"].notna()]
+        plp_df = cv_hi[cv_hi["clinvar_class"] == "P/LP"].sort_values("score_clean")
+        blb_df = cv_hi[cv_hi["clinvar_class"] == "B/LB"].sort_values("score_clean")
+        if len(plp_df) >= 2 and len(blb_df) >= 2:
+            has_clinvar_panel = True
+            all_s = pd.concat([plp_df["score_clean"], blb_df["score_clean"]]).astype(float)
+            s_vals = [float(all_s.min()), float(all_s.max()), wt]
+            if low_cut is not None:
+                s_vals.append(float(low_cut))
+            if high_cut is not None:
+                s_vals.append(float(high_cut))
+            s_lo = min(s_vals) - 0.12
+            s_hi = max(s_vals) + 0.14
+            if s_hi - s_lo < 0.8:
+                s_lo, s_hi = wt - 0.5, wt + 0.5
+
+            bx0, bx1 = 175.0, 920.0
+
+            def _bx(v: float) -> float:
+                u = (v - s_lo) / max(1e-6, s_hi - s_lo)
+                return bx0 + max(0.0, min(1.0, u)) * (bx1 - bx0)
+
+            auroc_v = cv.get("auroc_plp_vs_blb")
+            mw_p = cv.get("mannwhitney_p_plp_vs_blb")
+            meta_bits = []
+            if auroc_v is not None:
+                meta_bits.append(f"AUROC {float(auroc_v):.3f}")
+            if mw_p is not None:
+                meta_bits.append(f"Mann–Whitney p = {_fmt_p(mw_p)}")
+            panel_b_parts.append('<line x1="20" y1="210" x2="940" y2="210" class="rv-axis"/>')
+            panel_b_parts.append(f'<text x="20" y="234" class="rv-lbl">ClinVar ≥{min_stars}★ missense separation (SpliceAI ≤ {sa_cut:.2f})</text>')
+            panel_b_parts.append(f'<text x="940" y="234" text-anchor="end" class="rv-sub">{html.escape(" · ".join(meta_bits))}</text>')
+
+            # Synonymous band
+            if low_cut is not None and high_cut is not None:
+                sx0, sx1 = _bx(float(low_cut)), _bx(float(high_cut))
+                panel_b_parts.append(f'<rect x="{sx0:.1f}" y="266" width="{max(2.0, sx1 - sx0):.1f}" height="88" fill="#F5F5F7"/>')
+                panel_b_parts.append(f'<line x1="{sx0:.1f}" y1="260" x2="{sx0:.1f}" y2="358" stroke="#1D7AAB" stroke-width="1.1" stroke-dasharray="4 3" opacity="0.7"/>')
+                panel_b_parts.append(f'<line x1="{sx1:.1f}" y1="260" x2="{sx1:.1f}" y2="358" class="rv-cut"/>')
+                panel_b_parts.append(f'<text x="{sx0:.1f}" y="258" class="rv-sub">Synonymous 2.5–97.5% band</text>')
+            panel_b_parts.append(f'<line x1="{_bx(wt):.1f}" y1="266" x2="{_bx(wt):.1f}" y2="354" class="rv-wt"/>')
+
+            # B/LB row (y=298)
+            blb_med = float(blb_df["score_clean"].median())
+            panel_b_parts.append(f'<text x="20" y="294" class="rv-lbl" style="fill:#1D7AAB;">B / LB (n = {len(blb_df)})</text>')
+            panel_b_parts.append(f'<text x="20" y="311" class="rv-sub">Median {blb_med:.3f}</text>')
+            panel_b_parts.append(f'<line x1="{bx0:.1f}" y1="298" x2="{bx1:.1f}" y2="298" class="rv-axis"/>')
+            for idx_b, r_b in enumerate(blb_df.itertuples(index=False)):
+                jb = ((idx_b % 5) - 2) * 2.2
+                panel_b_parts.append(f'<circle cx="{_bx(float(r_b.score_clean)):.1f}" cy="{298.0 + jb:.1f}" r="3.4" fill="#1D7AAB" opacity="0.72"/>')
+            panel_b_parts.append(f'<line x1="{_bx(blb_med):.1f}" y1="286" x2="{_bx(blb_med):.1f}" y2="310" stroke="#176082" stroke-width="2.2"/>')
+
+            # P/LP row (y=339)
+            plp_med = float(plp_df["score_clean"].median())
+            panel_b_parts.append(f'<text x="20" y="335" class="rv-lbl" style="fill:#943744;">P / LP (n = {len(plp_df)})</text>')
+            panel_b_parts.append(f'<text x="20" y="352" class="rv-sub">Median {plp_med:.3f}</text>')
+            panel_b_parts.append(f'<line x1="{bx0:.1f}" y1="339" x2="{bx1:.1f}" y2="339" class="rv-axis"/>')
+            for idx_p, r_p in enumerate(plp_df.itertuples(index=False)):
+                jp = ((idx_p % 5) - 2) * 2.0
+                panel_b_parts.append(f'<circle cx="{_bx(float(r_p.score_clean)):.1f}" cy="{339.0 + jp:.1f}" r="4.0" fill="#CA7682" opacity="0.86"/>')
+            panel_b_parts.append(f'<line x1="{_bx(plp_med):.1f}" y1="327" x2="{_bx(plp_med):.1f}" y2="351" stroke="#7F2936" stroke-width="2.2"/>')
+
+            # Label up to 4 most-shifted P/LP alleles without x collisions
+            plp_sorted = plp_df.assign(_dist=(plp_df["score_clean"].astype(float) - wt).abs()).sort_values("_dist", ascending=False)
+            placed_x: list[float] = []
+            for r_p in plp_sorted.itertuples(index=False):
+                xp = _bx(float(r_p.score_clean))
+                if any(abs(xp - ox) < 68 for ox in placed_x):
+                    continue
+                placed_x.append(xp)
+                v_lbl = html.escape(str(r_p.variant).replace("p.", ""))
+                anchor = "end" if xp > bx1 - 40 else ("start" if xp < bx0 + 40 else "middle")
+                panel_b_parts.append(f'<text x="{xp:.1f}" y="326" text-anchor="{anchor}" style="fill:#7F2936;font-size:11px;font-weight:600;">{v_lbl} ({float(r_p.score_clean):.2f})</text>')
+                if len(placed_x) >= 4:
+                    break
+
+            # Bottom X axis ticks
+            panel_b_parts.append(f'<line x1="{bx0:.1f}" y1="370" x2="{bx1:.1f}" y2="370" class="rv-axis"/>')
+            for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+                tv = s_lo + frac * (s_hi - s_lo)
+                tx = _bx(tv)
+                anc = "start" if frac == 0.0 else ("end" if frac == 1.0 else "middle")
+                panel_b_parts.append(f'<text x="{tx:.1f}" y="384" text-anchor="{anc}" class="rv-sub">{tv:.2f}</text>')
+
+    svg_h = 392 if has_clinvar_panel else 198
+    most_shifted = max(dom_stats, key=lambda d: abs(d["median"] - wt))
+    direction = "elevates" if most_shifted["median"] > wt else "reduces"
+    heading = (
+        f"{most_shifted['name']} substitutions shift median score to {most_shifted['median']:.2f}"
+        + (" and separate ClinVar alleles" if has_clinvar_panel else f" relative to WT ({wt:.1f})")
+    )
+    if abs(most_shifted["median"] - wt) < 0.12:
+        heading = f"Domain-level mutational tolerance across {gene}" + (" and ClinVar allele separation" if has_clinvar_panel else "")
+
+    inner_svg = "\n    ".join(panel_a_parts + panel_b_parts)
+    return f"""
+<figure class="rv-figure" aria-label="{html.escape(gene)} domain tolerance and clinical overview">
+  <div class="rv-title">{html.escape(heading)}</div>
+  <svg viewBox="0 0 960 {svg_h}" width="100%" role="img" xmlns="http://www.w3.org/2000/svg" style="display:block;background:#FFFFFF;font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif;">
+    <defs>
+      <style>
+        .rv-lbl {{ fill:#111111; font-size:13px; font-weight:600; font-variant-numeric:tabular-nums; }}
+        .rv-sub {{ fill:#575B5F; font-size:11.5px; font-weight:400; font-variant-numeric:tabular-nums; }}
+        .rv-axis {{ stroke:#D8DCE0; stroke-width:1; }}
+        .rv-wt {{ stroke:#575B5F; stroke-width:1; stroke-dasharray:3 3; }}
+        .rv-cut {{ stroke:#CA7682; stroke-width:1.25; stroke-dasharray:4 3; }}
+      </style>
+    </defs>
+    {inner_svg}
+  </svg>
+  <figcaption>Overview synthesized directly from quality-filtered {html.escape(gene)} variant scores ({direction} signal in {html.escape(most_shifted['name'])}){', paired with SpliceAI-filtered ClinVar control separation' if has_clinvar_panel else ''}.</figcaption>
+</figure>
+"""
 
 
 def _build_multilayer_3d_viewer_html(
@@ -786,7 +1186,7 @@ def _build_multilayer_3d_viewer_html(
                 cv_color_by_pos[p] = CLINVAR_COLORS.get(exact, CLINVAR_COLORS["B/LB"])
 
     # Zoom buttons for non-linker domains
-    zoom_buttons = [{"label": "Full View", "start": None, "end": None}]
+    zoom_buttons = [{"label": "Full protein", "start": None, "end": None}]
     for d in domains:
         if "linker" not in str(d["name"]).lower():
             zoom_buttons.append({"label": f"{d['name']} ({d['start']}–{d['end']})", "start": int(d["start"]), "end": int(d["end"])})
@@ -839,21 +1239,26 @@ def _build_multilayer_3d_viewer_html(
     )
 
     return f"""
-<section id="interactive-3d-viewer" class="viewer-card">
-  <h3>Interactive 3D Structure Explorer — {html.escape(gene)} (Clickable Layers)</h3>
-  <div class="viewer-controls">
-    <div class="ctrl-row"><span class="ctrl-label">Structure:</span> {struct_btns}</div>
-    <div class="ctrl-row">
-      <span class="ctrl-label">Color Layer:</span>
-      <button class="vbtn layer-btn active" data-layer="score">Mean DMS Score (Blue=LoF / Red=GoF)</button>
-      <button class="vbtn layer-btn" data-layer="domains">Domains</button>
-      <button class="vbtn layer-btn" data-layer="clinvar">ClinVar ≥{min_stars}★ P/LP &amp; B/LB</button>
-      <button class="vbtn layer-btn" data-layer="clusters">Position Clusters</button>
-      <button class="vbtn layer-btn" data-layer="am">AlphaMissense</button>
-    </div>
-    <div class="ctrl-row"><span class="ctrl-label">Zoom:</span> {zoom_btns_html}</div>
+<section id="interactive-3d-viewer" class="viewer-stage">
+  <div class="stage-head">
+    <h3 class="stage-title">Interactive 3D structure explorer — {html.escape(gene)}</h3>
+    <span class="stage-hint">Drag to rotate, scroll to zoom, switch structures or color layers</span>
   </div>
-  <div id="viewer3d" style="width:100%;height:500px;position:relative;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;"></div>
+  <div class="viewer-controls">
+    <div class="ctrl-row"><span class="ctrl-label">Structure</span><div class="seg-group" role="group" aria-label="Structure">{struct_btns}</div></div>
+    <div class="ctrl-row">
+      <span class="ctrl-label">Color layer</span>
+      <div class="seg-group" role="group" aria-label="Color layer">
+        <button class="vbtn layer-btn active" data-layer="score">Mean DMS score</button>
+        <button class="vbtn layer-btn" data-layer="domains">Domains</button>
+        <button class="vbtn layer-btn" data-layer="clinvar">ClinVar ≥{min_stars}★ P/LP &amp; B/LB</button>
+        <button class="vbtn layer-btn" data-layer="clusters">Clusters</button>
+        <button class="vbtn layer-btn" data-layer="am">AlphaMissense</button>
+      </div>
+    </div>
+    <div class="ctrl-row"><span class="ctrl-label">Zoom</span><div class="seg-group" role="group" aria-label="Zoom">{zoom_btns_html}</div></div>
+  </div>
+  <div id="viewer3d" class="viewer-canvas"></div>
   <div id="viewer3d-legend" class="viewer-legend"></div>
   <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
   <script>
@@ -992,8 +1397,9 @@ def _md_to_simple_html(
     md_text: str,
     figure_paths: dict[str, dict[str, str]],
     viewer_html: str = "",
+    overview_svg_html: str = "",
 ) -> str:
-    """Zero-dependency Markdown-to-HTML converter supporting clickable links, tables, figures & 3D placeholder."""
+    """Zero-dependency Markdown-to-HTML converter supporting clickable links, tables, figures, SVG & 3D placeholder."""
     img_map: dict[str, str] = {}
     for _k, paths in figure_paths.items():
         p = Path(paths.get("png", ""))
@@ -1037,7 +1443,7 @@ def _md_to_simple_html(
         ln = lines[i].rstrip()
         if ln == "<!-- INTERACTIVE_3D_VIEWER -->":
             if in_table:
-                out.append("</tbody></table>")
+                out.append("</tbody></table></div>")
                 in_table = False
             _close_lists()
             if viewer_html:
@@ -1045,9 +1451,19 @@ def _md_to_simple_html(
             i += 1
             continue
 
+        if ln == "<!-- OVERVIEW_SVG -->":
+            if in_table:
+                out.append("</tbody></table></div>")
+                in_table = False
+            _close_lists()
+            if overview_svg_html:
+                out.append(overview_svg_html)
+            i += 1
+            continue
+
         if not ln:
             if in_table:
-                out.append("</tbody></table>")
+                out.append("</tbody></table></div>")
                 in_table = False
             _close_lists()
             i += 1
@@ -1075,7 +1491,7 @@ def _md_to_simple_html(
             _close_lists()
             cells = [c.strip() for c in ln.strip("|").split("|")]
             if not in_table:
-                out.append("<table><thead><tr>" + "".join(f"<th>{_inline(c)}</th>" for c in cells) + "</tr></thead><tbody>")
+                out.append('<div class="table-scroll"><table><thead><tr>' + "".join(f"<th>{_inline(c)}</th>" for c in cells) + "</tr></thead><tbody>")
                 in_table = True
                 if i + 1 < len(lines) and set(lines[i + 1].replace("|", "").replace(":", "").replace("-", "").strip()) == set():
                     i += 2
@@ -1085,7 +1501,7 @@ def _md_to_simple_html(
             i += 1
             continue
         elif in_table:
-            out.append("</tbody></table>")
+            out.append("</tbody></table></div>")
             in_table = False
 
         if ln.startswith("### "):
@@ -1125,11 +1541,12 @@ def _md_to_simple_html(
             out.append(f"<li>{_inline(re.sub(r'^\\d+\\.\\s+', '', ln))}</li>")
         else:
             _close_lists()
-            out.append(f"<p>{_inline(ln)}</p>")
+            p_cls = ' class="table-caption"' if re.match(r"^\*\*(Table \d+\.|Supplementary Table|Construct vs\. MANE Select|Multi-Tile Assembly|Tile Junction)", ln) else ""
+            out.append(f"<p{p_cls}>{_inline(ln)}</p>")
         i += 1
 
     if in_table:
-        out.append("</tbody></table>")
+        out.append("</tbody></table></div>")
     _close_lists()
     return "\n".join(out)
 
@@ -1140,53 +1557,529 @@ def _render_html_report(
     md_text: str,
     figure_paths: dict[str, dict[str, str]],
     viewer_html: str,
+    overview_svg_html: str = "",
+    kpi_items: list[dict[str, str]] | None = None,
 ) -> str:
-    body_html = _md_to_simple_html(md_text, figure_paths, viewer_html=viewer_html)
+    body_html = _md_to_simple_html(
+        md_text,
+        figure_paths,
+        viewer_html=viewer_html,
+        overview_svg_html=overview_svg_html,
+    )
+
+    # Extract masthead H1 + metadata ledger from top of rendered body
+    h1_html = html.escape(title)
+    meta_html = ""
+    m_head = re.match(r"^\s*<h1>(.*?)</h1>\s*<p>(.*?)</p>\s*<hr\s*/?>\s*", body_html, flags=re.S)
+    if m_head:
+        h1_html = m_head.group(1)
+        meta_html = m_head.group(2)
+        body_html = body_html[m_head.end():]
+
+    # Build sticky left-rail TOC from H2 headings
+    h2_matches = re.findall(r'<h2 id="([^"]+)">(.*?)</h2>', body_html)
+    toc_links = "\n      ".join(
+        f'<a class="toc-link" href="#{hid}" data-target="{hid}">{re.sub(r"<[^>]+>", "", htxt)}</a>'
+        for hid, htxt in h2_matches
+    )
+
+    # Build contextual top-bar shortcut links (only for sections actually present)
+    top_links: list[str] = []
+    if viewer_html:
+        top_links.append('<a href="#interactive-3d-viewer">3D explorer</a>')
+    for hid, htxt in h2_matches:
+        plain = re.sub(r"<[^>]+>", "", htxt).lower()
+        if "clinical" in plain:
+            top_links.append(f'<a href="#{hid}">ClinVar</a>')
+        elif "supplementary" in plain:
+            top_links.append(f'<a href="#{hid}">Table S1</a>')
+        elif "references" in plain:
+            top_links.append(f'<a href="#{hid}">References</a>')
+    top_links_html = "\n        ".join(top_links)
+
+    kpi_html = ""
+    if kpi_items:
+        cards = "".join(
+            f'<div class="kpi-item">'
+            f'<div class="kpi-label">{html.escape(k["label"])}</div>'
+            f'<div class="kpi-value">{html.escape(k["value"])}</div>'
+            f'<div class="kpi-note">{html.escape(k["note"])}</div>'
+            f"</div>"
+            for k in kpi_items
+        )
+        kpi_html = f'<div class="kpi-ledger">{cards}</div>'
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>{html.escape(title)}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet"/>
   <style>
-    body {{ font-family: "Iowan Old Style", "Palatino Linotype", Georgia, Cambria, serif; color: #1e293b; background: #f8fafc; margin: 0; padding: 32px 24px; line-height: 1.72; font-size: 16px; }}
-    .container {{ max-width: 1080px; margin: 0 auto; background: #ffffff; padding: 48px 58px; border-radius: 10px; box-shadow: 0 2px 16px rgba(15,23,42,0.06); }}
-    h1, h2, h3, table, figcaption, .viewer-card, .vbtn, .ctrl-label {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, sans-serif; }}
-    h1 {{ font-size: 1.85rem; line-height: 1.25; margin-top: 0; margin-bottom: 10px; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; letter-spacing: -0.01em; }}
-    h2 {{ font-size: 1.28rem; margin-top: 2.4rem; margin-bottom: 0.75rem; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; }}
-    h3 {{ font-size: 1.04rem; margin-top: 1.6rem; margin-bottom: 0.55rem; color: #176082; }}
-    p {{ margin: 0.85em 0; text-align: left; }}
-    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 0.84em; color: #0f172a; }}
-    table {{ border-collapse: collapse; width: 100%; margin: 12px 0 22px 0; font-size: 0.84rem; line-height: 1.45; }}
-    th, td {{ border: 1px solid #e2e8f0; padding: 6px 9px; text-align: left; }}
-    th {{ background: #f4f9fc; font-weight: 600; color: #0f172a; }}
-    tr:nth-child(even) td {{ background: #fafcfd; }}
-    figure {{ margin: 24px 0 22px 0; text-align: center; }}
-    figure img {{ max-width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 6px; }}
-    figcaption {{ margin-top: 9px; font-size: 0.85rem; line-height: 1.5; color: #475569; text-align: left; padding: 0 6px; }}
-    a {{ color: #1D7AAB; text-decoration: none; }}
-    a:hover {{ text-decoration: underline; color: #176082; }}
-    ol, ul {{ margin: 0.75em 0; padding-left: 1.5em; }}
-    li {{ margin: 0.35em 0; }}
-    .viewer-card {{ margin: 22px 0 26px 0; padding: 18px 22px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }}
-    .viewer-card h3 {{ margin-top: 0; margin-bottom: 10px; color: #0f172a; }}
-    .viewer-controls {{ display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }}
-    .ctrl-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
-    .ctrl-label {{ font-size: 0.82rem; font-weight: 600; color: #475569; min-width: 82px; }}
-    .vbtn {{ background: #ffffff; border: 1px solid #cbd5e1; color: #1e293b; border-radius: 6px; padding: 4px 10px; font-size: 0.8rem; cursor: pointer; transition: all 0.12s; }}
-    .vbtn:hover {{ background: #edf6fa; border-color: #63A1C4; }}
-    .vbtn.active {{ background: #1D7AAB; color: #ffffff; border-color: #1D7AAB; font-weight: 600; }}
-    .viewer-legend {{ margin-top: 10px; font-size: 0.84rem; color: #334155; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
-    .swatch {{ display: inline-block; width: 11px; height: 11px; border-radius: 3px; vertical-align: middle; margin-right: 3px; }}
-    .callout-warn {{ margin: 14px 0 18px 0; padding: 12px 16px; border-left: 4px solid #CA7682; background: #FDF5F6; border-radius: 0 6px 6px 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, sans-serif; font-size: 0.9rem; line-height: 1.55; color: #3A060D; }}
-    .callout-ok {{ margin: 12px 0 16px 0; padding: 10px 15px; border-left: 4px solid #1D7AAB; background: #F4F9FC; border-radius: 0 6px 6px 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, sans-serif; font-size: 0.88rem; line-height: 1.5; color: #176082; }}
-    @media print {{ body {{ background: white; padding: 0; }} .container {{ box-shadow: none; padding: 10px; }} }}
+    :root {{
+      --ground: #FFFFFF;
+      --surface-subtle: #F7F8FA;
+      --ink: #111111;
+      --ink-secondary: #575B5F;
+      --hairline: #D8DCE0;
+      --hairline-strong: #111111;
+      --accent: #1D7AAB;
+      --accent-dark: #176082;
+      --rose: #943744;
+
+      --font-serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+
+      --text-heading: 1.375rem;
+      --text-body: 1.0625rem;
+      --text-sm: 0.875rem;
+    }}
+
+    * {{ box-sizing: border-box; }}
+    html {{ scroll-behavior: smooth; }}
+    body {{
+      margin: 0;
+      background: var(--ground);
+      color: var(--ink);
+      font-family: var(--font-serif);
+      font-size: var(--text-body);
+      line-height: 1.68;
+      -webkit-font-smoothing: antialiased;
+    }}
+
+    .topbar {{
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--hairline);
+    }}
+    .topbar-inner {{
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 12px 32px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 20px;
+      font-family: var(--font-sans);
+    }}
+    .wordmark {{
+      font-size: 1rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+      white-space: nowrap;
+    }}
+    .wordmark span {{
+      font-weight: 400;
+      color: var(--ink-secondary);
+      margin-left: 8px;
+    }}
+    .top-links {{
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: var(--text-sm);
+    }}
+    .top-links a {{
+      color: var(--ink-secondary);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .top-links a:hover {{ color: var(--ink); }}
+
+    .page-grid {{
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 40px 32px 96px 32px;
+      display: grid;
+      grid-template-columns: 210px minmax(0, 1fr);
+      gap: 56px;
+      align-items: start;
+    }}
+
+    .toc-rail {{
+      position: sticky;
+      top: 72px;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      border-right: 1px solid var(--hairline);
+      padding-right: 20px;
+    }}
+    .toc-heading {{
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 10px;
+    }}
+    .toc-link {{
+      display: block;
+      padding: 5px 0 5px 10px;
+      margin-left: -12px;
+      color: var(--ink-secondary);
+      text-decoration: none;
+      line-height: 1.38;
+      border-left: 2px solid transparent;
+      transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .toc-link:hover {{ color: var(--ink); }}
+    .toc-link.active {{
+      color: var(--accent-dark);
+      font-weight: 600;
+      border-left-color: var(--accent);
+    }}
+
+    .manuscript {{
+      min-width: 0;
+      max-width: 920px;
+    }}
+
+    .masthead {{
+      padding-bottom: 24px;
+      border-bottom: 1.5px solid var(--hairline-strong);
+      margin-bottom: 32px;
+    }}
+    .masthead h1 {{
+      margin: 0 0 14px 0;
+      font-family: var(--font-serif);
+      font-size: clamp(2.1rem, 3.6vw, 2.9rem);
+      font-weight: 500;
+      line-height: 1.08;
+      letter-spacing: -0.028em;
+      color: var(--ink);
+    }}
+    .meta-ledger {{
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      color: var(--ink-secondary);
+      line-height: 1.55;
+      font-variant-numeric: tabular-nums;
+    }}
+    .meta-ledger strong {{ color: var(--ink); font-weight: 600; }}
+    .meta-ledger a {{ color: var(--accent-dark); text-decoration: none; border-bottom: 1px solid rgba(29, 122, 171, 0.3); }}
+    .meta-ledger a:hover {{ border-bottom-color: var(--accent-dark); }}
+
+    .kpi-ledger {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0;
+      margin: 24px 0 0 0;
+      padding-top: 18px;
+      border-top: 1px solid var(--hairline);
+      font-family: var(--font-sans);
+    }}
+    .kpi-item {{ padding-right: 18px; }}
+    .kpi-item + .kpi-item {{
+      padding-left: 18px;
+      border-left: 1px solid var(--hairline);
+    }}
+    .kpi-label {{
+      font-size: var(--text-sm);
+      color: var(--ink-secondary);
+      margin-bottom: 4px;
+    }}
+    .kpi-value {{
+      font-size: var(--text-heading);
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+    }}
+    .kpi-note {{
+      font-size: var(--text-sm);
+      color: var(--ink-secondary);
+      margin-top: 3px;
+      font-variant-numeric: tabular-nums;
+    }}
+
+    .manuscript h2 {{
+      font-family: var(--font-sans);
+      font-size: var(--text-heading);
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      margin: 52px 0 16px 0;
+      padding-top: 20px;
+      border-top: 1px solid var(--hairline);
+      scroll-margin-top: 72px;
+    }}
+    .manuscript > h2:first-of-type {{
+      margin-top: 0;
+      padding-top: 0;
+      border-top: none;
+    }}
+    .manuscript h3 {{
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--ink);
+      margin: 30px 0 10px 0;
+      scroll-margin-top: 72px;
+    }}
+    .manuscript p,
+    .manuscript ul,
+    .manuscript ol {{
+      max-width: 65ch;
+      font-size: var(--text-body);
+      margin: 0 0 1.05em 0;
+    }}
+    .manuscript ul, .manuscript ol {{ padding-left: 1.35em; }}
+    .manuscript li {{ margin-bottom: 0.45em; }}
+    .manuscript a {{
+      color: var(--accent-dark);
+      text-decoration: underline;
+      text-decoration-color: rgba(29, 122, 171, 0.35);
+      text-underline-offset: 2px;
+      transition: text-decoration-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .manuscript a:hover {{ text-decoration-color: var(--accent-dark); }}
+
+    code {{
+      font-family: var(--font-mono);
+      font-size: 0.85em;
+      color: var(--ink);
+      background: var(--surface-subtle);
+      padding: 1px 5px;
+      border-radius: 3px;
+    }}
+
+    .callout-warn, .callout-ok {{
+      max-width: 65ch;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      line-height: 1.55;
+      padding: 10px 0 10px 16px;
+      margin: 20px 0 24px 0;
+      background: transparent;
+    }}
+    .callout-warn {{ border-left: 2.5px solid var(--rose); color: var(--ink); }}
+    .callout-warn strong {{ color: var(--rose); }}
+    .callout-ok {{ border-left: 2.5px solid var(--accent); color: var(--ink); }}
+
+    .table-caption {{
+      max-width: none !important;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm) !important;
+      color: var(--ink);
+      margin: 28px 0 8px 0 !important;
+    }}
+    .table-scroll {{
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      margin: 0 0 32px 0;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      line-height: 1.45;
+      font-variant-numeric: tabular-nums;
+      border-top: 1.5px solid var(--hairline-strong);
+      border-bottom: 1.5px solid var(--hairline-strong);
+    }}
+    th {{
+      text-align: left;
+      font-weight: 600;
+      color: var(--ink);
+      padding: 9px 12px 9px 0;
+      border-bottom: 1px solid var(--hairline-strong);
+      background: transparent;
+      white-space: nowrap;
+    }}
+    td {{
+      padding: 8px 12px 8px 0;
+      border-bottom: 1px solid var(--hairline);
+      color: var(--ink);
+      vertical-align: top;
+    }}
+    tbody tr:last-child td {{ border-bottom: none; }}
+
+    figure {{
+      margin: 32px 0 36px 0;
+      padding: 0;
+      text-align: left;
+    }}
+    figure img {{
+      display: block;
+      max-width: 100%;
+      height: auto;
+      border: none;
+      border-radius: 0;
+      background: var(--ground);
+    }}
+    figcaption {{
+      margin-top: 10px;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      line-height: 1.5;
+      color: var(--ink-secondary);
+      max-width: 78ch;
+    }}
+    .rv-figure {{
+      margin: 28px 0 36px 0;
+      padding: 20px 0 24px 0;
+      border-top: 1px solid var(--hairline);
+      border-bottom: 1px solid var(--hairline);
+    }}
+    .rv-title {{
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 14px;
+      letter-spacing: -0.01em;
+    }}
+
+    .viewer-stage {{
+      margin: 36px 0 40px 0;
+      padding: 22px 0 24px 0;
+      border-top: 1.5px solid var(--hairline-strong);
+      border-bottom: 1px solid var(--hairline);
+      font-family: var(--font-sans);
+    }}
+    .stage-head {{
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      margin-bottom: 14px;
+    }}
+    .stage-title {{
+      margin: 0 !important;
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--ink);
+    }}
+    .stage-hint {{ font-size: var(--text-sm); color: var(--ink-secondary); }}
+    .viewer-controls {{ display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }}
+    .ctrl-row {{ display: flex; flex-wrap: nowrap; align-items: center; gap: 8px 12px; min-width: 0; }}
+    .ctrl-label {{ font-size: var(--text-sm); font-weight: 500; color: var(--ink-secondary); min-width: 78px; flex-shrink: 0; }}
+    .seg-group {{
+      display: inline-flex;
+      flex-wrap: nowrap;
+      max-width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border: 1px solid var(--hairline);
+      border-radius: 6px;
+      background: var(--ground);
+    }}
+    .vbtn {{
+      appearance: none;
+      background: transparent;
+      border: none;
+      border-right: 1px solid var(--hairline);
+      color: var(--ink-secondary);
+      padding: 5px 10px;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .vbtn:last-child {{ border-right: none; }}
+    .vbtn:hover {{ background: var(--surface-subtle); color: var(--ink); }}
+    .vbtn.active {{ background: var(--ink); color: var(--ground); font-weight: 600; }}
+    .viewer-canvas {{
+      width: 100%;
+      height: 500px;
+      position: relative;
+      background: var(--ground);
+      border-top: 1px solid var(--hairline);
+      border-bottom: 1px solid var(--hairline);
+    }}
+    .viewer-legend {{
+      margin-top: 12px;
+      font-size: var(--text-sm);
+      color: var(--ink-secondary);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+      align-items: center;
+    }}
+    .swatch {{ display: inline-block; width: 11px; height: 11px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }}
+    hr {{ border: none; border-top: 1px solid var(--hairline); margin: 32px 0; }}
+
+    @media (max-width: 1020px) {{
+      .page-grid {{ grid-template-columns: 1fr; gap: 24px; padding: 28px 20px 64px 20px; }}
+      .toc-rail {{ position: static; border-right: none; border-bottom: 1px solid var(--hairline); padding: 0 0 14px 0; display: flex; flex-wrap: wrap; gap: 4px 16px; }}
+      .toc-heading {{ width: 100%; margin-bottom: 4px; }}
+      .toc-link {{ border-left: none; padding-left: 0; margin-left: 0; }}
+    }}
+    @media (max-width: 680px) {{
+      .topbar-inner {{ padding: 10px 16px; gap: 12px; align-items: center; }}
+      .wordmark span {{ display: none; }}
+      .top-links {{ gap: 12px; overflow-x: auto; white-space: nowrap; -webkit-overflow-scrolling: touch; }}
+      .ctrl-row {{ flex-direction: column; align-items: flex-start; gap: 6px; }}
+      .kpi-ledger {{ grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 16px; }}
+      .kpi-item:nth-child(3) {{ padding-left: 0; border-left: none; }}
+      .viewer-canvas {{ height: 360px; }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      html {{ scroll-behavior: auto; }}
+      * {{ transition: none !important; animation: none !important; }}
+    }}
+    @media print {{
+      .topbar, .toc-rail {{ display: none !important; }}
+      .page-grid {{ display: block; padding: 0; }}
+      .manuscript {{ max-width: none; }}
+    }}
   </style>
 </head>
 <body>
-  <div class="container">
-    {body_html}
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="wordmark" href="#">Fowler Lab <span>Variant Effect Map Report</span></a>
+      <nav class="top-links" aria-label="Report shortcuts">
+        {top_links_html}
+      </nav>
+    </div>
+  </header>
+
+  <div class="page-grid">
+    <aside class="toc-rail" aria-label="Contents">
+      <div class="toc-heading">Contents</div>
+      {toc_links}
+    </aside>
+
+    <main class="manuscript">
+      <header class="masthead">
+        <h1>{h1_html}</h1>
+        {f'<div class="meta-ledger">{meta_html}</div>' if meta_html else ''}
+        {kpi_html}
+      </header>
+      {body_html}
+    </main>
   </div>
+
+  <script>
+    (function() {{
+      var links = Array.from(document.querySelectorAll('.toc-link'));
+      var targets = links.map(function(a) {{ return document.getElementById(a.dataset.target); }}).filter(Boolean);
+      if (!('IntersectionObserver' in window) || !targets.length) return;
+      var obs = new IntersectionObserver(function(entries) {{
+        entries.forEach(function(e) {{
+          if (e.isIntersecting) {{
+            links.forEach(function(a) {{ a.classList.toggle('active', a.dataset.target === e.target.id); }});
+          }}
+        }});
+      }}, {{ rootMargin: '-12% 0px -72% 0px' }});
+      targets.forEach(function(t) {{ obs.observe(t); }});
+    }})();
+  </script>
 </body>
 </html>
 """
