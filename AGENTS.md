@@ -67,10 +67,10 @@ Always run through `uv` (set `MPLCONFIGDIR=/tmp/mpl_cache` in sandboxed environm
 uv sync --extra dev
 MPLCONFIGDIR=/tmp/mpl_cache uv run pytest -v
 
-# 1. Initialize project directory & draft config
+# 1. Initialize project directory & draft config (pointing at a unified Tier-1B seqtoscore workspace)
 uv run dms-analysis init ~/projects/ETV6 \
   --gene ETV6 \
-  --cluster-dir /net/fowler/vol1/shared/pipeline_outputs/LABELSEQ/20261218_dfowler_ETV6_abundance_basal \
+  --cluster-dir /net/fowler/vol1/shared/pipeline_outputs/LABELSEQ/ETV6_abundance \
   --assay labelseq_abundance \
   --construct-tag "N-term 3xFlag-MCP"
 
@@ -111,7 +111,7 @@ When a user asks you to analyze a new DMS dataset, **do not dump a long question
    - Run `dms-analysis init` and `dms-analysis fetch` (or `inspect` if already pulled).
    - Read `provenance.json`, `qc_summary.json`, and `inspect` JSON output to see variant classes, replicate pairwise *r* / *ρ*, median barcodes per replicate, and any `auto_flagged_outlier_replicates`.
 2. **Conduct a concise targeted interview (3–5 short questions max):**
-   - **Assay & construct:** Confirm what the assay measures, N- vs C-terminal tag (e.g., C-term tags exclude nonsense variants), cell line/treatment condition, and any known control variants or biological questions the user cares about most.
+   - **Assay, construct & canonical naming:** Confirm what the assay measures, N- vs C-terminal tag (e.g., C-term tags exclude nonsense variants), cell line, standardized `condition` label (**`Untreated`** for unperturbed baseline, **`DMSO`** for vehicle, `HSP90i`, `SerumStarve`, etc. — so tracks like `EGFR__labelseq_abundance_Untreated` stay uniform across tiles and runs), and any known control variants or biological questions the user cares about most. Note that per-tile `seqtoscore` cells (`scores/<Library>__<assay>__<Condition>/`) stitch seamlessly whether drawn from individual-tile or pooled-tube Tier-1B workspaces.
    - **Filtering choices:** Present any auto-flagged outlier replicates (e.g., ETV6 Rep 3 with *r* ≈ 0.25 vs Rep 1–2 *r* = 0.75), barcode support, or under-sequencing caveats, and confirm which replicates/filters to apply (`exclude_replicates`, `min_reps`, `min_mean_barcodes`, primary `score` vs standardized `std_score`).
    - **Protein, domains & structure:** Confirm canonical UniProt isoform, whether to use AlphaFold or a specific experimental PDB structure, and any custom functional domains/motifs/binding interfaces (e.g., DNA-binding surface, ligand pocket, partner-binding cleft) to annotate.
    - **Human/clinical context & report focus:** Confirm ClinVar star threshold (default `>= 1★`, SpliceAI `DS_max <= 0.20`, with gene-wide ClinVar inventory and `>= 2★` subset for context), primary disease/inheritance mode, and any specific sections or emphasis requested for the Variant Effect Map Report.

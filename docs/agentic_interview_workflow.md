@@ -17,7 +17,7 @@ Extract automatically:
 
 ### Phase 2 — Concise Scientist Interview (3–5 Targeted Questions)
 Only ask about genuinely ambiguous or interpretive choices:
-1. **Assay & biological context:** Confirm what the construct/assay measures (e.g., steady-state abundance via N- or C-terminal LABEL-seq, activity, interaction), cell line, and key biological questions or known benchmark variants.
+1. **Assay, canonical naming & biological context:** Confirm what the construct/assay measures (e.g., steady-state abundance via N- or C-terminal LABEL-seq, activity, interaction), cell line, standardized `condition` label (**`Untreated`** for unperturbed baseline, **`DMSO`** for vehicle, or standardized perturbation like `HSP90i`, `SerumStarve`, `anti-A2` so `ASSEMBLED_DATASETS/` track names stay consistent across tiles), and key biological questions or known benchmark variants.
 2. **QC & filtering confirmation:** Show the per-replicate correlation/barcode summary and any auto-flagged outlier replicate(s). Confirm `exclude_replicates`, `min_reps`, `min_mean_barcodes`, and score track (`score` vs `std_score`).
 3. **Protein isoform, domains & structure:** Confirm canonical UniProt accession, AlphaFold vs. canonical experimental PDB structures (`canonical_pdbs`, `focus_structure_range`), and any specialized domains/motifs/binding interfaces to highlight.
 4. **Clinical & population focus:** Confirm ClinVar primary star threshold (default `>= 1★`, `SpliceAI DS_max <= 0.20`, with gene-wide inventory and `>= 2★` context), associated human disease/inheritance mode, and any specific clinical or gnomAD variants to highlight.
