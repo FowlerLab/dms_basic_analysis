@@ -1004,3 +1004,60 @@ def test_multi_tile_assembly_sync_publish_and_catalog(tmp_path: Path) -> None:
     assert "upstream changed" in str(cat_stale.loc["20261223_SB1_SB2_v2", "warnings"])
 
 
+def test_report_surfaces_upstream_excluded_replicates_and_reasons(tmp_path: Path) -> None:
+    layout = ProjectLayout.from_root(tmp_path / "EGFR_TEST")
+    layout.ensure_dirs()
+    (layout.data_raw / "qc_summary.json").write_text(
+        json.dumps(
+            {
+                "cell": "EGFR_SB2__labelseq_abundance__HSP90i",
+                "excluded_replicates": [3],
+                "excluded_replicate_reasons": {
+                    "3": "Outlier replicate (Rep 1 vs 2 r=0.529; Rep 3 r=0.225-0.244)"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    raw_df = _make_synthetic_scores(n_res=15)
+    clean_df, audit = filter_and_reaggregate(raw_df, FilterConfig(auto_detect_outlier_reps=False))
+    clean_df["domain"] = "Kinase"
+    clean_df["clinvar_stars"] = np.nan
+    clean_df["clinvar_class"] = ""
+    clean_df["gnomad_af"] = 0.0
+    clean_df["am_pathogenicity"] = np.nan
+    clean_df["revel_score"] = np.nan
+    pos_df = (
+        clean_df[clean_df["variant_category"] == "missense"]
+        .groupby("position", as_index=False)
+        .agg(wt_aa=("wt_aa", "first"), domain=("domain", "first"), n_missense=("score_clean", "count"), mean_score=("score_clean", "mean"))
+    )
+    pos_df["n_clinvar_plp"] = 0
+
+    cfg = AnalysisConfig(project_dir=str(layout.root))
+    cfg.protein.gene = "EGFR"
+    cfg.assay.condition = "HSP90i"
+    from dataclasses import asdict
+
+    md_path, html_path = generate_report(
+        cfg,
+        layout,
+        filter_audit=asdict(audit),
+        annotation_summary={"uniprot": {"uniprot_id": "P00533", "gene": "EGFR", "length": 15, "domains": []}},
+        cluster_summary=None,
+        figure_paths={},
+        clean_df=clean_df,
+        pos_df=pos_df,
+    )
+    md_txt = md_path.read_text(encoding="utf-8")
+    html_txt = html_path.read_text(encoding="utf-8")
+    assert "Replicate Exclusion Notice (Upstream `seqtoscore`)" in md_txt
+    assert "Rep 3" in md_txt
+    assert "Outlier replicate (Rep 1 vs 2 r=0.529; Rep 3 r=0.225-0.244)" in md_txt
+    assert "Excluded (upstream `seqtoscore`)" in md_txt
+    assert "Rep 3 excl upstream" in html_txt
+    assert "Outlier replicate (Rep 1 vs 2 r=0.529; Rep 3 r=0.225-0.244)" in html_txt
+
+
+

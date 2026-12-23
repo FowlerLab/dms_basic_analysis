@@ -62,6 +62,73 @@ def _embed_png_data_uri(png_path: Path) -> str:
     return f"data:image/png;base64,{b64}"
 
 
+def _load_upstream_excluded_replicates(layout: ProjectLayout) -> list[dict[str, Any]]:
+    """Inspect fetched upstream seqtoscore qc_summary.json files for excluded replicates & reasons."""
+    candidates: list[tuple[str, Path]] = []
+    single_qc = layout.data_raw / "qc_summary.json"
+    if single_qc.exists():
+        candidates.append(("", single_qc))
+    tiles_root = layout.data_raw / "tiles"
+    if tiles_root.is_dir():
+        for qc_p in sorted(tiles_root.glob("*/qc_summary.json")):
+            candidates.append((qc_p.parent.name, qc_p))
+
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for tile_label, qc_path in candidates:
+        try:
+            payload = json.loads(qc_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        excl = payload.get("excluded_replicates") or []
+        if not excl:
+            continue
+        reasons_map = payload.get("excluded_replicate_reasons") or {}
+        if not isinstance(reasons_map, dict):
+            reasons_map = {}
+        cell = str(payload.get("cell") or "").strip()
+        for rep in excl:
+            rep_key = str(rep)
+            dedup_key = (tile_label, cell, rep_key)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            reason = reasons_map.get(rep_key)
+            if reason is None and isinstance(rep, int):
+                reason = reasons_map.get(rep)
+            records.append(
+                {
+                    "tile": tile_label,
+                    "cell": cell,
+                    "replicate": rep,
+                    "reason": str(reason or "").strip(),
+                }
+            )
+    return records
+
+
+def _format_replicates_summary_cell(
+    filter_audit: dict[str, Any],
+    upstream_excluded: list[dict[str, Any]],
+) -> str:
+    kept = filter_audit.get("kept_replicates") or []
+    local_excl = filter_audit.get("excluded_replicates") or []
+    parts = [f"Kept: `{kept}`"]
+    if local_excl:
+        parts.append(f"Excluded (downstream QC): `{local_excl}`")
+    if upstream_excluded:
+        up_items = []
+        for rec in upstream_excluded:
+            prefix = f"{rec['tile']} " if rec.get("tile") else ""
+            up_items.append(f"{prefix}Rep {rec['replicate']}")
+        parts.append(f"Excluded (upstream `seqtoscore`): `{', '.join(up_items)}`")
+    if not local_excl and not upstream_excluded:
+        parts.append("Excluded: `none`")
+    return " · ".join(parts)
+
+
 def generate_report(
     cfg: AnalysisConfig,
     layout: ProjectLayout,
@@ -82,6 +149,7 @@ def generate_report(
     vep = annotation_summary.get("vep") or {}
     mane_chk = annotation_summary.get("mane_select_check") or {}
     narrative = _load_narrative(cfg.report.narrative_file)
+    upstream_excluded = _load_upstream_excluded_replicates(layout)
 
     uniprot_id = str(up.get("uniprot_id") or "")
     ensg = str(up.get("ensembl_gene_id") or "")
@@ -206,7 +274,7 @@ def generate_report(
             f"| MANE Select WT check | {mane_row_val} |",
             f"| Scored variants (post-filter) | **{filter_audit['n_output_variants']:,}** ({n_mis:,} missense, {n_syn:,} synonymous, {n_del:,} 3-nt del, {n_non:,} nonsense) |",
             f"| Missense coverage | {cov_display} |",
-            f"| Replicates kept / excluded | Kept: `{filter_audit.get('kept_replicates')}` · Excluded: `{filter_audit.get('excluded_replicates') or 'none'}` |",
+            f"| Replicates kept / excluded | {_format_replicates_summary_cell(filter_audit, upstream_excluded)} |",
             f"| Kept-replicate correlation | Mean Pearson *r* = **{_fmt_num(filter_audit.get('kept_pairwise_pearson_mean'))}** · Spearman *ρ* = **{_fmt_num(filter_audit.get('kept_pairwise_spearman_mean'))}** |",
             f"| Synonymous 2.5–97.5% range | {_fmt_num(low_cut)} – {_fmt_num(high_cut)} (median {_fmt_num(syn_t.get('synonymous_median'))}; {_fmt_num(frac_mis_low, 1, '%')} low / {_fmt_num(frac_mis_high, 1, '%')} high missense) |",
             f"| Structure–function | Score vs RSA *ρ* = **{_fmt_num(st.get('spearman_score_vs_rsa'))}** (*p* = {_fmt_p(st.get('p_score_vs_rsa'))}); Buried med = {_fmt_num(st.get('buried_median_score'))} vs Exposed = {_fmt_num(st.get('exposed_median_score'))} |",
@@ -286,6 +354,38 @@ def generate_report(
         md.append("")
 
     excl_reps = filter_audit.get("excluded_replicates") or []
+    if upstream_excluded:
+        up_lines = [
+            "> **Replicate Exclusion Notice (Upstream `seqtoscore`):** "
+            "One or more biological replicates were excluded upstream prior to downstream analysis and omitted from final variant scores:"
+        ]
+        for rec in upstream_excluded:
+            scope_parts = [p for p in (rec.get("tile"), rec.get("cell")) if p]
+            scope_lbl = f" (`{' / '.join(scope_parts)}`)" if scope_parts else ""
+            reason_txt = rec.get("reason") or "No reason recorded in upstream config.yaml."
+            up_lines.append(f"> - **Rep {rec['replicate']}**{scope_lbl}: {reason_txt}")
+        md.extend(up_lines)
+        md.append("")
+
+    if excl_reps:
+        reasons_list = [
+            f"Rep {item.get('replicate')}: {item.get('reason')}"
+            if item.get("replicate") is not None and item.get("reason")
+            else str(item.get("reason") or "")
+            for item in (filter_audit.get("auto_flagged_replicates") or [])
+            if item.get("reason")
+        ]
+        reason_clause = (
+            " — " + "; ".join(reasons_list)
+            if reasons_list
+            else " (explicitly configured via `filtering.exclude_replicates`)."
+        )
+        md.append(
+            f"> **Replicate Exclusion Notice (Downstream QC):** "
+            f"Replicate(s) `{excl_reps}` were excluded during downstream replicate QC and omitted from clean variant aggregation{reason_clause}"
+        )
+        md.append("")
+
     if narrative.get("data_quality_notes"):
         md.append(str(narrative["data_quality_notes"]).strip())
         md.append("")
@@ -298,6 +398,12 @@ def generate_report(
                 f"Final clean scores were recomputed strictly from the retained replicates `{filter_audit.get('kept_replicates')}`, yielding **{filter_audit['n_output_variants']:,}** scored variants "
                 f"({cov_pct:.1f}% theoretical missense coverage) with mean pairwise Pearson *r* = **{_fmt_num(filter_audit.get('kept_pairwise_pearson_mean'))}** "
                 f"and Spearman *ρ* = **{_fmt_num(filter_audit.get('kept_pairwise_spearman_mean'))}** (**Table 2**, **Figure 2**)."
+            )
+        elif upstream_excluded:
+            md.append(
+                f"All {len(filter_audit.get('kept_replicates') or [])} retained biological replicates from upstream `seqtoscore` passed downstream correlation and barcode-support quality control "
+                f"(see **Replicate Exclusion Notice** above for replicate(s) excluded upstream), "
+                f"yielding **{filter_audit['n_output_variants']:,}** scored variants ({cov_pct:.1f}% theoretical missense coverage; **Table 2**, **Figure 2**)."
             )
         else:
             md.append(
@@ -713,6 +819,7 @@ def generate_report(
             cov_pct=cov_pct,
             pos_scored=pos_scored,
             is_tiled=is_tiled,
+            upstream_excluded=upstream_excluded,
         )
         html_doc = _render_html_report(
             title=title,
@@ -741,6 +848,7 @@ def _build_headline_kpis(
     cov_pct: float,
     pos_scored: int,
     is_tiled: bool,
+    upstream_excluded: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     """Build 4 concise top-level headline metrics for the editorial report masthead."""
     cv = annotation_summary.get("clinvar") or {}
@@ -767,8 +875,18 @@ def _build_headline_kpis(
 
     kept = filter_audit.get("kept_replicates") or []
     excl = filter_audit.get("excluded_replicates") or []
+    up_excl = upstream_excluded or []
     rep_r = filter_audit.get("kept_pairwise_pearson_mean")
-    excl_note = f" · Rep {','.join(str(x) for x in excl)} excl" if excl else " · all reps kept"
+    excl_parts: list[str] = []
+    if excl:
+        excl_parts.append(f"Rep {','.join(str(x) for x in excl)} excl")
+    if up_excl:
+        up_lbls = [
+            f"{rec['tile']} Rep {rec['replicate']}" if rec.get("tile") else f"Rep {rec['replicate']}"
+            for rec in up_excl
+        ]
+        excl_parts.append(f"{', '.join(up_lbls)} excl upstream")
+    excl_note = f" · {'; '.join(excl_parts)}" if excl_parts else " · all reps kept"
     kpi2 = {
         "label": "Replicate agreement",
         "value": f"r = {_fmt_num(rep_r)}" if rep_r is not None else f"{len(kept)} rep(s)",
